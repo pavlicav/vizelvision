@@ -205,6 +205,14 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(upstream.calls, [FULL + "index.m3u8"])
         self.assertIn(b"&quality=full", raw)
 
+    def test_far_viewers_keep_thirty_seconds_however_long_mediamtx_says_its_segments_are(self):
+        """MediaMTX declares #EXT-X-TARGETDURATION:3 over its 1 s segments: still all 30."""
+        raw = media_playlist(100, 40).replace(b"TARGETDURATION:1", b"TARGETDURATION:3")
+        preview = MasterPreview(MasterConfig(enabled=True), opener=lambda *a, **k: io.BytesIO(raw))
+        far, _ = preview.read("video1_stream.m3u8", "session=s", client="100.70.6.82")
+        self.assertEqual(far.count(b"#EXTINF"), 30)
+        self.assertIn(b"#EXT-X-MEDIA-SEQUENCE:110\n", far)
+
     def test_far_viewers_keep_thirty_seconds_of_two_second_segments(self):
         preview, _ = self.preview(low=low_playlist(200, 30))
         far, _ = preview.read("video1_stream.m3u8", "session=s&quality=low", client="100.66.124.86")

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ipaddress
-import math
 import re
 import threading
 from urllib.error import HTTPError, URLError
@@ -18,7 +17,8 @@ from .master import MasterStreamError
 # the window, so a long one is a delay for nearby viewers: those on this host or its LAN get
 # the newest LOCAL_WINDOW segments, as MediaMTX served everyone before 2026-11-21.
 LOCAL_WINDOW = 7
-# Others get this much: all 30 of the full path's 1 s segments, 15 of the low path's 2 s ones.
+# Others get this much: all 30 of the full path's 1 s segments, 15 of the low path's 2 s ones,
+# counted by their own lengths (newest_lasting).
 FAR_WINDOW_SECONDS = 30
 _TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 # Tags that belong to the one segment they precede. (MAP and KEY carry on to the segments
@@ -73,10 +73,19 @@ def live_window(playlist, keep):
     return b"\n".join(lines)
 
 
-def target_duration(playlist):
-    """A media playlist's #EXT-X-TARGETDURATION in seconds, or None."""
-    match = re.search(rb"^#EXT-X-TARGETDURATION:(\d+)", playlist, re.M)
-    return int(match.group(1)) if match else None
+def newest_lasting(playlist, seconds):
+    """How many of a media playlist's newest segments last ``seconds`` together (all of them
+    when they do not; one at least). By their #EXTINF, not #EXT-X-TARGETDURATION: MediaMTX
+    declares 3 over its 1 s segments, and a window counted from that kept 10 s, not 30
+    (2026-11-23: viviserv2's Roku, told to start 10 s back, sat at its oldest segment and
+    lost the picture at the first hiccup)."""
+    durations = [float(found) for found in re.findall(rb"^#EXTINF:([0-9.]+)", playlist, re.M)]
+    kept, total = 0, 0.0
+    for duration in reversed(durations):
+        if total >= seconds:
+            break
+        kept, total = kept + 1, total + duration
+    return max(kept, 1)
 
 
 def with_quality(playlist, quality):
@@ -165,7 +174,7 @@ class MasterPreview:
                     if nearby(client):
                         raw = live_window(raw, LOCAL_WINDOW)
                     else:
-                        raw = live_window(raw, math.ceil(FAR_WINDOW_SECONDS / (target_duration(raw) or 1)))
+                        raw = live_window(raw, newest_lasting(raw, FAR_WINDOW_SECONDS))
                     if asked:
                         raw = with_quality(raw, quality)
                     content_type = "application/vnd.apple.mpegurl"
