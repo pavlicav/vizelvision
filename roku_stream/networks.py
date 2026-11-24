@@ -17,6 +17,9 @@ teams, or sports.local_simulcast) goes back on from the antenna.
 Since 2026-11-22 a game on one of these networks is suggested over the air (Networks.over_air,
 sports._suggest): Washington's station, or another market's (TV Thing's viviserv2 in Lansing)
 for its own teams' regional games, unless TV Thing rates that station's reception below good.
+Since 2026-11-23 so is a local team's game no network puts there (a cable or streaming one, or
+one with no national broadcast), on the station its own market's guide lists it on
+(Networks.home_station).
 """
 from __future__ import annotations
 
@@ -151,6 +154,53 @@ class Networks:
                   'name': str(item.get('name') or network), 'market': market,
                   'reception': self.reception(market, item.get('rf_channel'))} for item in items]
         return next((s for s in found if s['reception'] in CLEAN_RECEPTION), found[0] if found else None)
+
+    def _station(self, row, market):
+        """A catalog or guide row as a station: {source_id, channel_id, number, name, market, reception}."""
+        return {'source_id': ANTENNA_SOURCE, 'channel_id': row['id'], 'number': str(row.get('number') or ''),
+                'name': str(row.get('name') or row['id']), 'market': market,
+                'reception': self.reception(market, row.get('rf_channel'))}
+
+    def home_station(self, title, at, market=HOME_MARKET, league=None, number=None):
+        """A market's antenna station carrying a local team's game at ``at`` (unix time): the one
+        whose guide listing then names both teams, in its title or episode title (GLSN's "NBA
+        Basketball" over "Detroit Pistons at Orlando Magic"); or, for an NFL game, a plain NFL
+        one (FOX 5 lists the Commanders' simulcast of ESPN's Monday Night Football as "NFL
+        Football"); failing those, the station at virtual channel ``number`` while its guide
+        lists nothing then (past the listings' day or two). A station listing something else
+        then is not it. {source_id, channel_id, number, name, market, reception}, or None."""
+        wanted = teams(title)
+        if self.tv is None or not self.tv.config.enabled:
+            return None
+        try:
+            channels = self.tv.get('guide')['data']['channels']
+        except (RokuStreamError, KeyError, TypeError):
+            channels = {}
+        rows = [row for row in (channels.values() if isinstance(channels, dict) else ())
+                if isinstance(row, dict) and row.get('kind') == 'digital' and isinstance(row.get('id'), str)
+                and (row.get('market') or HOME_MARKET) == market]
+        found, listed = [], set()
+        for row in rows:
+            for event in row.get('events') or ():
+                try:
+                    airing = event['start'] <= at < event['start'] + event['duration']
+                except (KeyError, TypeError):
+                    continue
+                if not airing:
+                    continue
+                listed.add(str(row.get('number') or ''))
+                words = set(re.findall(r'\w+', f"{event.get('title') or ''} {event.get('episode_title') or ''}".casefold()))
+                if wanted and all(team in words for team in wanted):
+                    found.insert(0, row)          # naming the teams beats a plain NFL listing
+                elif league == 'nfl' and 'nfl' in words:
+                    found.append(row)
+        if found:
+            return self._station(found[0], market)
+        if number is None or number in listed:
+            return None
+        row = next((row for row in rows if str(row.get('number') or '') == number), None) or next(
+            (item for item in self._items(market) if str(item.get('number') or '') == number), None)
+        return self._station(row, market) if row else None
 
     def network_of(self, channel_id):
         """The YouTube TV channel carrying the same station as an antenna channel (WTTG's 5.1

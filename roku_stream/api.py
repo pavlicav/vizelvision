@@ -1597,6 +1597,7 @@ def serve(config: AppConfig) -> None:
     coordinator.networks = Networks(config, sources.tv)
     sports.antenna_only = coordinator.networks.antenna_only
     sports.over_air = coordinator.networks.over_air
+    sports.home_station = coordinator.networks.home_station
     # YouTube TV has its own market's CBS and FOX: its listings say which regional NFL game is on (sports.py).
     sports.listings = lambda: sources.tv.get('guide')['data']['channels']
     if config.master.enabled:

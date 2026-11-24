@@ -86,10 +86,26 @@ class NflRecoveryTests(unittest.TestCase):
         event['competitions'][0]['competitors'][0]['team']['abbreviation'] = home
         return event
 
+    @staticmethod
+    def stations(**listed):
+        """Networks.home_station over a guide: ``listed`` maps a market to the station whose
+        listing names the game (or None), with FOX 5 at 5.1 and GLSN at 47.2 when unlisted."""
+        unlisted = {('dc', '5.1'): ('wttg_dt_5_1', 'WTTG-DT'), ('lansing', '47.2'): ('lansing/glsn_47_2', 'GLSN')}
+        asked = []
+
+        def home_station(title, at, market, league, number):
+            asked.append((title, at, market, league, number))
+            found = listed.get(market) or unlisted.get((market, number))
+            return found and {'source_id': 'tv-thing-digital', 'channel_id': found[0], 'number': number or '?',
+                              'name': found[1], 'market': market, 'reception': 'good'}
+        home_station.asked = asked
+        return home_station
+
     def test_a_commanders_game_on_nfl_network_is_also_on_fox_5(self):
         catalog = self.catalog(self.event(1, ('NFL Net',), '2026-10-04T13:30Z'),
                                self.event(2, ('NFL Net',), '2026-10-04T13:30Z', home='DAL'),
                                self.event(3, ('CBS',), '2026-10-04T17:00Z'))
+        catalog.home_station = self.stations()
         self.assertEqual(catalog.local_simulcast('nfl', 1, '2026-10-04'), 'WTTG')
         self.assertIsNone(catalog.local_simulcast('nfl', 2, '2026-10-04'), 'not a Washington game')
         self.assertIsNone(catalog.local_simulcast('nfl', 3, '2026-10-04'), 'already on a network')
@@ -126,6 +142,55 @@ class NflRecoveryTests(unittest.TestCase):
         self.assertEqual(games('2026-11-22')[1]['suggested_target']['source_id'], 'sunday-ticket')
         catalog.over_air = None
         self.assertEqual(games('2026-11-22')[3]['suggested_target'], {'source_id': 'youtube-tv', 'channel_id': 'NBC'})
+
+    def test_a_local_teams_game_no_network_puts_on_the_antenna_is_on_its_own_station(self):
+        """2026-11-23: Bengals at Commanders, on ESPN, was on FOX 5 too, and the schedule offered
+        only YouTube TV's ESPN. A local team's game is on its own market's station."""
+        mnf = espn_event(1, 'Cincinnati Bengals', 'Washington Commanders', broadcasts=('ESPN',))
+        mnf['date'] = '2026-11-24T01:15Z'
+        away = self.event(2, ('ESPN',), '2026-11-24T01:15Z', home='SF')     # BOS at SF: nobody's local team
+        regional = self.event(3, ('FOX',), '2026-11-22T18:00Z')              # a Sunday regional game
+        catalog = self.catalog(mnf, away, regional)
+        catalog.home_station = self.stations()
+        catalog.over_air = lambda network, market: None                       # FOX 5 not clean that Sunday
+
+        def games(day):
+            return {g['game_id']: g for g in catalog.games('nfl', day)['games']}
+        monday = games('2026-11-23')
+        self.assertEqual(monday[1]['suggested_target'], {'source_id': 'tv-thing-digital', 'channel_id': 'wttg_dt_5_1'})
+        self.assertEqual(monday[1]['roku_target'], {'source_id': 'youtube-tv', 'channel_id': 'ESPN'})
+        self.assertEqual(monday[1]['note'], 'Over the air on 5.1 WTTG-DT (reception good).')
+        title, at, market, league, number = catalog.home_station.asked[0]
+        self.assertEqual((title, market, league, number), ('Cincinnati Bengals at Washington Commanders', 'dc', 'nfl', '5.1'))
+        self.assertEqual(at, datetime(2026, 11, 24, 1, 20, tzinfo=timezone.utc).timestamp(), 'past the pre-game show')
+        self.assertEqual(monday[2]['suggested_target'], {'source_id': 'youtube-tv', 'channel_id': 'ESPN'})
+        self.assertIsNone(monday[2]['home_station'])
+        # A regional Sunday game stays with its own rules: the station listing NFL may have another.
+        self.assertEqual(games('2026-11-22')[3]['suggested_target'], {'source_id': 'youtube-tv', 'channel_id': 'FOX'})
+        # A station received only fairly is not suggested.
+        catalog.home_station = lambda *args: {**self.stations()(*args), 'reception': 'fair'}
+        self.assertEqual(games('2026-11-23')[1]['suggested_target'], {'source_id': 'youtube-tv', 'channel_id': 'ESPN'})
+
+    def test_the_pistons_games_no_one_carries_nationally_are_on_lansings_glsn(self):
+        pistons = espn_event(1, 'Detroit Pistons', 'Orlando Magic', broadcasts=())
+        pistons['date'] = '2026-11-25T00:00Z'
+        teams = pistons['competitions'][0]['competitors']
+        teams[0]['team']['abbreviation'], teams[1]['team']['abbreviation'] = 'ORL', 'DET'
+        national = espn_event(2, 'Detroit Pistons', 'Boston Celtics', broadcasts=('ESPN',))
+        national['date'] = '2026-11-25T00:30Z'
+        national['competitions'][0]['competitors'][1]['team']['abbreviation'] = 'DET'
+        catalog = self.catalog(pistons, national)
+        catalog.home_station = self.stations()
+        games = {g['game_id']: g for g in catalog.games('nba', '2026-11-24')['games']}
+        self.assertEqual(games[1]['suggested_target'], {'source_id': 'tv-thing-digital', 'channel_id': 'lansing/glsn_47_2'})
+        self.assertEqual(games[1]['note'], 'Over the air on 47.2 GLSN in Lansing (reception good).')
+        self.assertIsNone(games[1]['roku_target'])
+        # One on ESPN may be exclusive to it: GLSN only if its listing names the game.
+        self.assertEqual(games[2]['suggested_target'], {'source_id': 'youtube-tv', 'channel_id': 'ESPN'})
+        catalog.home_station = self.stations(lansing=('lansing/glsn_47_2', 'GLSN'))
+        games = {g['game_id']: g for g in catalog.games('nba', '2026-11-24')['games']}
+        self.assertEqual(games[2]['suggested_target']['channel_id'], 'lansing/glsn_47_2')
+        self.assertEqual(games[2]['roku_target'], {'source_id': 'youtube-tv', 'channel_id': 'ESPN'})
 
     def test_sunday_ticket_lists_only_sunday_afternoon_cbs_and_fox_games(self):
         catalog = self.catalog(self.event(1, ('NFL Net',), '2026-10-04T13:30Z'),

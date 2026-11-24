@@ -124,6 +124,46 @@ class NetworksTests(unittest.TestCase):
         self.assertEqual({row['network']: (row['antenna'] or {}).get('channel_id') for row in networks.listing()}['FOX'],
                          'wttg_dt_5_1')
 
+    def test_a_local_teams_game_is_on_the_station_its_market_lists_it_on(self):
+        kickoff = 1795483200                       # 2026-11-23 20:15 Eastern, a few minutes in
+        def row(id, number, name, rf, events, market=None):
+            return {'id': id, 'number': number, 'name': name, 'rf_channel': rf, 'kind': 'digital', 'events': events,
+                    **({'market': market} if market else {})}
+        def event(title, episode=None, start=kickoff - 600, duration=4 * 3600):
+            return {'start': start, 'duration': duration, 'title': title, **({'episode_title': episode} if episode else {})}
+        guide = {'5.1': row('wttg_dt_5_1', '5.1', 'WTTG-DT', 36, [event('NFL Football')]),
+                 '7.1': row('wjla_7_1', '7.1', 'WJLA', 7, [event('Dancing with the Stars')]),
+                 'youtube-tv/ESPN': {'id': 'ESPN', 'kind': 'roku', 'events': [event('NFL Football', 'Bengals at Commanders')]},
+                 'digital@lansing/47.2': row('lansing/glsn_47_2', '47.2', 'GLSN', 28, [
+                     event('NBA Basketball', 'Detroit Pistons at Orlando Magic')], market='lansing')}
+        tv = FakeTv(guide=guide)
+        tv.tuners = [{'market': 'dc', 'health': {'36': 'good'}}, {'market': 'lansing', 'health': {'28': 'good'}}]
+        networks = Networks(SimpleNamespace(resolve_channel=resolve), tv)
+        mnf = 'Cincinnati Bengals at Washington Commanders'
+        fox5 = {'source_id': 'tv-thing-digital', 'channel_id': 'wttg_dt_5_1', 'number': '5.1', 'name': 'WTTG-DT',
+                'market': 'dc', 'reception': 'good'}
+        # FOX 5 lists the simulcast as plain "NFL Football" (YouTube TV's rows are not the antenna).
+        self.assertEqual(networks.home_station(mnf, kickoff, 'dc', 'nfl'), fox5)
+        self.assertIsNone(networks.home_station(mnf, kickoff, 'dc', 'nba'), 'a plain NFL listing is no other league')
+        # A listing naming both teams, in its episode title, in another market.
+        self.assertEqual(networks.home_station('Detroit Pistons at Orlando Magic', kickoff, 'lansing', 'nba', '47.2'),
+                         {'source_id': 'tv-thing-digital', 'channel_id': 'lansing/glsn_47_2', 'number': '47.2',
+                          'name': 'GLSN', 'market': 'lansing', 'reception': 'good'})
+        # Naming the teams beats a plain NFL listing.
+        guide['9.1'] = row('wusa_hd_9_1', '9.1', 'WUSA-HD', 9, [event('NFL Football', 'Bengals at Commanders')])
+        self.assertEqual(networks.home_station(mnf, kickoff, 'dc', 'nfl')['channel_id'], 'wusa_hd_9_1')
+        del guide['9.1']
+        # Past the listings, the team's station; a station listing something else then is not it.
+        later = kickoff + 5 * 86400
+        self.assertEqual(networks.home_station(mnf, later, 'dc', 'nfl', '5.1'), fox5)
+        self.assertIsNone(networks.home_station(mnf, later, 'dc', 'nfl'), 'no station to take it to be on')
+        guide['5.1']['events'].append(event('The Simpsons', start=later - 600, duration=1800))
+        self.assertIsNone(networks.home_station(mnf, later, 'dc', 'nfl', '5.1'))
+        # Without a guide row, the catalog's.
+        self.assertEqual(networks.home_station(mnf, later, 'dc', 'nfl', '4.1')['channel_id'], 'wrc_hd_4_1')
+        tv.error = SourceUnavailableError('TV-Thing guide request failed (URLError)')
+        self.assertIsNone(networks.home_station(mnf, kickoff, 'dc', 'nfl', '5.1'))
+
     def test_mlb_game_follows_its_youtube_tv_channel(self):
         target = {'source_id': 'mlb', 'channel_id': '1', 'date': '2026-10-03'}
         fox = {'preferred_source': {'provider': 'youtube_tv', 'channel': 'FOX'}}

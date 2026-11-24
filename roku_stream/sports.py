@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from .baseball import EXCLUSIVES, scoreline
 from .errors import BaseballScheduleError, ChannelNotFoundError, ConfigError
-from .networks import CLEAN_RECEPTION, HOME_MARKET, MARKET_NAMES, MARKET_STATIONS, NETWORKS, teams
+from .networks import CLEAN_RECEPTION, HOME_MARKET, MARKET_NAMES, MARKET_STATIONS, NETWORKS, call_sign, teams
 
 ESPN_URL = 'https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard?dates={day}'
 ESPN_WEEK_URL = 'https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard{query}'
@@ -61,7 +61,17 @@ LISTINGS_SECONDS = 60
 # A Commanders game on a national cable channel is also broadcast over the air in DC: the
 # channel -> the station's call sign. ESPN's feed does not list these. NFL Network on FOX 5
 # was seen on 2026-10-04 (Colts at Commanders, in London); add others once seen.
-LOCAL_SIMULCASTS = {'WSH': {'NFL Network': 'WTTG'}}
+# A local team's games are on a station in its own market whatever network has them nationally,
+# or when none does (_home_station): the NFL simulcasts a team's cable and streaming games over
+# the air in its market (the Commanders' on FOX 5: NFL Network on 2026-10-04, ESPN's Monday
+# Night Football on 2026-11-23), and the Pistons' other games are on Lansing's GLSN (WSYM's
+# 47.2). (league, team) -> (its market, the virtual channel there the game is taken to be on
+# while the guide does not list it yet, or None to go by the guide alone). Outside the NFL, only
+# a game with no national broadcast is taken to be there: a national one may be exclusive.
+HOME_TEAMS = {('nfl', 'WSH'): ('dc', '5.1'), ('nfl', 'BAL'): ('dc', None), ('nfl', 'DET'): ('lansing', None),
+              ('nba', 'DET'): ('lansing', '47.2')}
+# How far into a game its station's listing is read: past the pre-game show.
+HOME_LISTING_SECONDS = 300
 # ESPN network labels that differ from a configured channel name or alias.
 NETWORK_ALIASES = {'NFL NET': 'NFL Network', 'NFL NETWORK': 'NFL Network', 'ESPN 2': 'ESPN2',
                    'FOX SPORTS 1': 'FS1', 'NBA TV': 'NBA TV', 'NHL NET': 'NHL Network',
@@ -286,12 +296,15 @@ class SportsCatalog:
         which hold YouTube TV's own market's listings, or raises when TV Thing has none.
         antenna_only(network) is Networks.antenna_only: the station of a network only the antenna has.
         over_air(network, market) is Networks.over_air: a market's antenna station for a network,
-        with its reception; games on one are suggested there (_over_air)."""
+        with its reception; games on one are suggested there (_over_air).
+        home_station(title, at, market, league, number) is Networks.home_station: the station a
+        local team's game is listed on (_home_station)."""
         self.config, self.baseball = config, baseball
         self.scoreboard = scoreboard or EspnScoreboard()
         self.listings, self.clock = listings, clock
         self.antenna_only = None
         self.over_air = None
+        self.home_station = None
         self._listed = (None, {})
 
     def _youtube_tv_listings(self):
@@ -399,6 +412,12 @@ class SportsCatalog:
         antenna = {'source_id': station['source_id'], 'channel_id': station['channel_id']} if station else None
         air = None if prime or antenna or (espn and not channels) else self._over_air(
             channels, regional, regional_networks, on_youtube_tv, sides)
+        # A local team's game no network puts on the antenna (on a cable or streaming network, or
+        # with no national broadcast): its own market's station. Never a regional Sunday game's,
+        # or one on a broadcast network: the station listing NFL then may have another game.
+        home = None if air or antenna or regional or set(channels) & set(NETWORKS) else \
+            self._home_station(game, sides, start, national=bool(national))
+        air = air or home
         if prime:
             suggestion = prime
             note = 'Thursday Night Football on Prime Video. Sign in on the Roku if prompted.'
@@ -433,7 +452,23 @@ class SportsCatalog:
                 'prime_video_target': prime, 'on_sunday_ticket': on_ticket,
                 'sunday_ticket_target': ticket if on_ticket else None,
                 'espn_unlimited': stream, 'espn_unlimited_target': espn, 'antenna_target': antenna,
-                'roku_target': roku_target, 'over_air': air}
+                'roku_target': roku_target, 'over_air': air, 'home_station': home}
+
+    def _home_station(self, game, sides, start, national=False):
+        """The station in its own market that carries a local team's game (HOME_TEAMS,
+        Networks.home_station), when TV Thing receives it well (CLEAN_RECEPTION); or None.
+        ``national``: a network has it nationally, so outside the NFL only a listing says so."""
+        if self.home_station is None or start is None:
+            return None
+        at = start.timestamp() + HOME_LISTING_SECONDS
+        for side in sorted(filter(None, sides)):
+            market, number = HOME_TEAMS.get((game['league'], side), (None, None))
+            if national and game['league'] != 'nfl':
+                number = None
+            station = self.home_station(game['title'], at, market, game['league'], number) if market else None
+            if station and station.get('reception') in CLEAN_RECEPTION:
+                return station
+        return None
 
     def _over_air(self, channels, regional, regional_networks, on_youtube_tv, sides):
         """The antenna station a game on a broadcast network is suggested on, or None: a regional
@@ -625,17 +660,12 @@ class SportsCatalog:
         return found, list(dict.fromkeys(warnings))
 
     def local_simulcast(self, league, game_id, requested_date=None):
-        """The call sign of the DC station that also broadcasts a game shown on a national cable
-        channel (LOCAL_SIMULCASTS), or None."""
-        if league != 'nfl':
+        """The call sign of the Washington station that carries a local team's game no network
+        puts on the antenna (_home_station: FOX 5 has the Commanders' on ESPN), or None."""
+        if league == 'mlb':
             return None
-        game = self._suggest(self.game(league, game_id, requested_date))
-        for side in ('home', 'away'):
-            stations = LOCAL_SIMULCASTS.get((game.get(side) or {}).get('abbreviation'), {})
-            sign = next((stations[c] for c in game['channels'] if c in stations), None)
-            if sign:
-                return sign
-        return None
+        home = self._suggest(self.game(league, game_id, requested_date))['home_station']
+        return call_sign(home['name']) if home and home['market'] == HOME_MARKET else None
 
     def markets(self, league, game_id, requested_date=None):
         """Whether YouTube TV ('youtube_tv', its market's stations) and the antenna ('antenna',
