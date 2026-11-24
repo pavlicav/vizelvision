@@ -528,7 +528,33 @@ class PolicyTests(unittest.TestCase):
             pol.step([segment(t, 0.1, ad_overlay="YouTube TV ad label")], t + 5, ahead=[segment(t + 1, 0.1)])
         self.assertTrue(pol.muted, "the label holds the mute whatever P(ad) says")
         pol.step([segment(60, 0.1, "black")], 65, ahead=[segment(61, 0.1)])
-        self.assertFalse(pol.muted)
+        self.assertFalse(pol.muted, "the first second the label is gone for good")
+
+    def test_an_ad_labels_match_dropping_out_mid_ad_does_not_end_its_mute(self):
+        # 2026-11-23, NHL on YouTube TV, P(ad) 0 throughout: label up 26-30 s, gone 31-32, up
+        # 33-36. It went quiet for 5 s, back for 2, quiet for 4. The look ahead sees it come
+        # back: one mute, and the sound back the first second it is gone for good.
+        def labelled(t):
+            return "YouTube TV ad label" if 26 <= t <= 30 or 33 <= t <= 36 else None
+        pol = Policy(PolicyConfig(grace=0))
+        aired = []
+        for t in range(20, 45):
+            pol.step([segment(t, 0.0, ad_overlay=labelled(t))], t + 12,
+                     ahead=[segment(t + k, 0.0, ad_overlay=labelled(t + k)) for k in range(1, 12)])
+            aired.append(pol.muted)
+        self.assertEqual([s.start for s in pol.all_spans()], [26])
+        self.assertEqual([t for t, quiet in zip(range(20, 45), aired) if quiet], list(range(26, 37)))
+
+    def test_a_gap_longer_than_label_gap_ends_the_mute_at_once(self):
+        def labelled(t):
+            return "YouTube TV ad label" if 26 <= t <= 30 or 35 <= t <= 38 else None
+        pol = Policy(PolicyConfig(grace=0))
+        aired = []
+        for t in range(20, 45):
+            pol.step([segment(t, 0.0, ad_overlay=labelled(t))], t + 12,
+                     ahead=[segment(t + k, 0.0, ad_overlay=labelled(t + k)) for k in range(1, 12)])
+            aired.append(pol.muted)
+        self.assertEqual([t for t, quiet in zip(range(20, 45), aired) if quiet], list(range(26, 31)) + list(range(35, 39)))
 
     def test_a_return_needs_only_the_next_few_seconds_to_agree(self):
         pol = Policy(PolicyConfig(grace=0, open_at="any"))

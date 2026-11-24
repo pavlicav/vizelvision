@@ -26,7 +26,9 @@ that gets through.
   * At once while an ad player's label is up (YouTube TV's "Sponsored"): no seam, P(ad)
     or settled look ahead needed, and the mute holds while the label stays up, even if the
     sports feed says play is live (still not in the grace after a take, or after "it's
-    the show").
+    the show"), and through a gap in it no longer than label_gap that the look ahead sees
+    the label come back after: its match drops out for a second or two mid-ad. The sound
+    still comes back the first second the label is gone for good, never later.
   * ``bug_return`` (off: on 10/5 it held mutes through the stadium b-roll a game comes
     back on): the detector ends a mute only where the score bug is back.
   * In an inning break (the feed's), for reopen_window after an unmute, a mute starts again
@@ -96,6 +98,12 @@ class PolicyConfig:
     break_z: float = -2.5
     min_hold: float = 30.0            # an operator's "it's an ad" stays quiet at least this long
     held_seams: tuple = ("black", "silence")   # where an operator's mute may end after min_hold
+    # A mute the ad label held stays through a gap in it this short, if the look ahead sees the
+    # label back by then. Its match drops out for a second or two mid-ad, and a mute it began has
+    # nothing else to hold it (P(ad) may be 0: the detector cannot see the ad itself): on
+    # 2026-11-23 NHL on YouTube TV went quiet for 5 s, back for 2, quiet for 4, within one ad.
+    # Only what is seen ahead decides, so the programme's sound is never late.
+    label_gap: float = 3.0
     agree: float = 3.0                # a mute ends when the next this-many seconds seen ahead agree it's the programme
                                       # (all of the look-ahead, 8 s, until 10/5: returns came back late)
     # On 2026-10-07 the feed's "live" ended mutes 4-15 s before YouTube TV's return, six times,
@@ -126,6 +134,7 @@ class Span:
     seam: str | None = None
     why: list | None = None           # [headline, detail]: the confidence and the evidence, when it began
     by_label: bool = False            # an ad label began it (YouTube TV's "Sponsored")
+    label_at: float | None = None     # the last second an ad label was up in it (None: never)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -207,6 +216,8 @@ class Policy:
                 span.peak = max(span.peak, p)
                 if p >= c.t_confirm or labelled:
                     span.confirmed = True
+                if labelled:
+                    span.label_at = t
                 if self.held == "mute":
                     if p >= c.t_unmute:
                         self.held_seam = False
@@ -220,8 +231,10 @@ class Policy:
                         self._close(t, "show" if p < c.t_unmute else "capped")
                     continue
                 back = not (c.bug_return and getattr(seg, "bug_after", None) is False)
-                if labelled and t - span.start < (c.max_mute_gated if gate else c.max_mute):
-                    pass                                  # an ad player's label: an ad, for sure
+                label = labelled or (span.label_at is not None and any(
+                    getattr(r, "ad_overlay", None) for r in segments[i + 1:] + ahead if r.start <= t + c.label_gap))
+                if label and t - span.start < (c.max_mute_gated if gate else c.max_mute):
+                    pass                                  # an ad player's label, up or back in a moment: an ad, for sure
                 elif gate == "live":
                     sure = (not span.by_label and p >= c.t_confirm and all(r >= c.t_confirm for r in near)
                             and t - self.live_since < c.gate_hold)
@@ -258,6 +271,7 @@ class Policy:
                 self.need_seam = False
                 self._open(t, seam=seg.seam, p=p)
                 self.current.by_label = bool(labelled)
+                self.current.label_at = t if labelled else None
                 if p >= c.t_confirm or labelled:
                     self.current.confirmed = True
 
