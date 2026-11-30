@@ -107,6 +107,11 @@ class AdLibrary:
                     del self.learnt[sh]
             self.dirty = self.dirty or bool(heard)
 
+    def summary(self) -> dict:
+        with self.lock:
+            return {"seed": len(self.seed), "learnt": len(self.learnt),
+                    "known": sum(v[0] >= KNOWN_MIN for v in self.learnt.values())}
+
     def save(self, now: float | None = None) -> None:
         if not self.path or not self.dirty:
             return

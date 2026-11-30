@@ -387,6 +387,8 @@ def card_file(settings):
 
 
 class MyAds:
+    _PLAYS_KEEP_DAYS = 8
+
     def __init__(self, socket_path, *, lenient=False):
         base = Path(socket_path)
         self.path = base.with_name('my-ads.json')
@@ -394,12 +396,27 @@ class MyAds:
         self.plays_path = base.with_name('my-ads-plays.jsonl')
         self.lenient = lenient
         self.lock = threading.RLock()
+        self._read_cache = None     # ((mtime_ns, size, ino), validated_dict)
+        self._plays_lock = threading.Lock()
+        self._plays_state = None    # (ino, offset, floor, rows)
 
     def read(self):
         try:
-            return validate(json.loads(self.path.read_text()), lenient=self.lenient)
+            st = self.path.stat()
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         except FileNotFoundError:
+            self._read_cache = None
             return copy.deepcopy(DEFAULTS)
+        cached = self._read_cache
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+        try:
+            value = validate(json.loads(self.path.read_text()), lenient=self.lenient)
+        except FileNotFoundError:
+            self._read_cache = None
+            return copy.deepcopy(DEFAULTS)
+        self._read_cache = (sig, value)
+        return copy.deepcopy(value)
 
     def save(self, value):
         value = validate(value)
@@ -571,7 +588,60 @@ class MyAds:
         return path
 
     def plays(self, since=0.):
-        return read_plays(self.plays_path, since)
+        with self._plays_lock:
+            try:
+                st = self.plays_path.stat()
+            except OSError:
+                self._plays_state = None
+                return []
+            state = self._plays_state
+            if state is not None and state[0] == st.st_ino and st.st_size >= state[1] and since >= state[2]:
+                ino, offset, floor, rows = state
+                if st.st_size > offset:
+                    try:
+                        with open(self.plays_path, 'rb') as f:
+                            f.seek(offset)
+                            chunk = f.read(st.st_size - offset)
+                    except OSError:
+                        return [r for r in rows if r['at'] >= since]
+                    end = chunk.rfind(b'\n') + 1
+                    for line in chunk[:end].splitlines():
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict) and isinstance(row.get('at'), (int, float)) and row['at'] >= floor:
+                            rows.append(row)
+                    offset += end
+                    cutoff = time.time() - self._PLAYS_KEEP_DAYS * 86400
+                    if cutoff > floor + 3600:
+                        floor = cutoff
+                        rows = [r for r in rows if r['at'] >= floor]
+                    self._plays_state = (ino, offset, floor, rows)
+                return [r for r in rows if r['at'] >= since]
+            # Cold read or older window requested: populate incremental cache for recent windows.
+            floor = min(since, time.time() - self._PLAYS_KEEP_DAYS * 86400) if since > 0 else 0.0
+            rows = []
+            try:
+                with open(self.plays_path, 'rb') as f:
+                    size = f.seek(0, 2)
+                    start = max(0, size - 4 * 1024 * 1024)
+                    f.seek(start)
+                    data = f.read(size - start)
+            except OSError:
+                self._plays_state = None
+                return []
+            end = data.rfind(b'\n') + 1
+            lines = data[:end].splitlines()[1 if start else 0:]
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get('at'), (int, float)) and row['at'] >= floor:
+                    rows.append(row)
+            self._plays_state = (st.st_ino, start + end, floor, rows)
+            return [r for r in rows if r['at'] >= since]
 
 
 # ---------------------------------------------------------------- upload checks (web app)

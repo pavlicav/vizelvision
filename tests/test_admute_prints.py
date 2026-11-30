@@ -135,6 +135,18 @@ class EvidenceTests(unittest.TestCase):
         ev.add([], 100.0)
         self.assertTrue(all(math.isnan(v) for v in ev.features(50).values()))
 
+    def test_fp_show_noise_floor_gates_random_collisions(self):
+        db = FP.PrintDB()
+        ev = FP.PrintEvidence(db)
+        theme_t, theme_h = fake_landmarks(0, 10, 19)
+        db._insert("show", theme_t, theme_h, {"src": "repeat"})
+        # Build an unrelated ad window sharing only 3 hashes with the show clip (noise collisions).
+        ad_t, ad_h = fake_landmarks(100, 6, 20, rate=30)
+        ad_h[:3] = theme_h[:3]
+        ad_t[:3] = 101.0 + theme_t[:3]
+        ev.add(list(zip(ad_t, ad_h)), 110.0)
+        self.assertEqual(ev.features(103)["show"], 0.0, "random 3-hash collisions stay gated at 0.0")
+
 
 class DetectorTests(unittest.TestCase):
     def test_a_known_ad_is_recognised(self):

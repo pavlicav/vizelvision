@@ -480,6 +480,8 @@ class PrintEvidence:
     REPEAT_RUN = 4               # seconds of show that repeats earlier show, to learn it as show sound
     SHOW_CLEAR = 30              # ... at least this far from anything settled as ad
     SHOW_REPEAT = 0.12           # share of a second's landmarks that must agree to call it a repeat
+    SHOW_MIN_VOTES = 4           # noise floor for fp_show: random 2-3 hash collisions across 150+ show
+    SHOW_NOISE = 0.10            # clips would otherwise fire on every commercial second
 
     def __init__(self, db: PrintDB | None = None):
         self.db = db if db is not None else PrintDB()
@@ -543,7 +545,8 @@ class PrintEvidence:
             self.hits[s] = (cid, offset)
         else:
             self.hits.pop(s, None)
-        out["show"] = self.db.match(qt, qh, "show")[0] / n
+        show_votes = self.db.match(qt, qh, "show")[0]
+        out["show"] = show_votes / n if show_votes >= self.SHOW_MIN_VOTES and show_votes >= self.SHOW_NOISE * n else 0.0
         out["repeat"] = self.ads.votes(qt, qh) / n if len(self.ads) else 0.0
         return out
 

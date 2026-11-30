@@ -786,7 +786,7 @@ class Service:
         self.path = sock.with_name("admute.sock")
         self.state_path = sock.with_name("admute-state.json")
         self.trace_path = sock.with_name("admute-trace.jsonl")
-        self.trace_rows: list[dict] = []
+        self.trace_rows: collections.deque = collections.deque(maxlen=3600)
         self.trace_lock = threading.Lock()
         self.labels_path = sock.with_name("admute-labels.jsonl")
         self.frames = FrameStore(sock.with_name("admute-frames"))
@@ -819,6 +819,7 @@ class Service:
         self.show_marks = (None, set())    # (labels file mtime, span ids marked "Was the show")
         self.settings_store = AdMuteSettings(sock, lenient=True)
         self.settings = self.settings_store.read()
+        self.judge.set_budget(float(self.settings.get("judge_budget", 1.0)))
         server = cfg.get("server", {})
         self.web = f"http://127.0.0.1:{server.get('port', 6969)}"
         self.api_key = server.get("api_key")
@@ -1230,44 +1231,58 @@ class Service:
                     self._send(msg)
 
     # settings, queue, page ---------------------------------------------------------
+    def _step(self, name, fn):
+        """Run one housekeeping step without letting a transient error kill the thread."""
+        try:
+            fn()
+        except Exception:
+            log.exception("housekeeping step %s failed", name)
+
     def _housekeeping(self):
         next_queue = next_save = 0.
         while not self.stopping.wait(STATE_EVERY):
             try:
-                self.settings = self.settings_store.read()
-            except Exception as exc:
-                log.warning("cannot read ad-mute settings: %s", exc)
-            self.choose_engine()
-            self.judge_ok = bool(self.settings.get("judge", True)) and \
-                self.judge.why_not(float(self.settings.get("judge_budget", 1.0))) is None
-            try:
-                self.captions_on = bool(self.captions.read()["enabled"])
-            except Exception as exc:
-                log.debug("cannot read caption settings: %s", exc)
-            if time.monotonic() >= next_queue:
-                next_queue = time.monotonic() + QUEUE_EVERY
-                self._follow_queue()
-            self._commands()
-            self._write_state()
-            self._write_trace()
-            self._catalogue()
-            self.frames.prune()
-            self._prune_pictures()
-            if time.monotonic() >= next_save:
-                next_save = time.monotonic() + 60
-                with self.lock:
-                    sessions = list(self.sessions.values())
-                for session in sessions:
-                    with session.lock:
-                        session.det.overlays.flush()
                 try:
-                    self.library.save()
-                    self.prints.save()
-                    self.overlays.save()
-                except OSError as exc:
-                    log.warning("cannot save the ad libraries: %s", exc)
-                self.marked_show("")      # picks up new "Was the show" marks
-                self._seed_inbox()
+                    self.settings = self.settings_store.read()
+                except Exception as exc:
+                    log.warning("cannot read ad-mute settings: %s", exc)
+                self._step("engine", self.choose_engine)
+                budget = float(self.settings.get("judge_budget", 1.0))
+                self.judge.set_budget(budget)
+                self.judge_ok = bool(self.settings.get("judge", True)) and self.judge.why_not(budget) is None
+                try:
+                    self.captions_on = bool(self.captions.read()["enabled"])
+                except Exception as exc:
+                    log.debug("cannot read caption settings: %s", exc)
+                if time.monotonic() >= next_queue:
+                    next_queue = time.monotonic() + QUEUE_EVERY
+                    self._step("queue", self._follow_queue)
+                self._step("commands", self._commands)
+                self._step("state", self._write_state)
+                self._step("trace", self._write_trace)
+                self._step("catalogue", self._catalogue)
+                self._step("frames", self.frames.prune)
+                self._step("pictures", self._prune_pictures)
+                if time.monotonic() >= next_save:
+                    next_save = time.monotonic() + 60
+                    self._step("save", self._save_libraries)
+            except Exception:
+                log.exception("housekeeping tick failed")
+
+    def _save_libraries(self):
+        with self.lock:
+            sessions = list(self.sessions.values())
+        for session in sessions:
+            with session.lock:
+                session.det.overlays.flush()
+        try:
+            self.library.save()
+            self.prints.save()
+            self.overlays.save()
+        except OSError as exc:
+            log.warning("cannot save the ad libraries: %s", exc)
+        self.marked_show("")      # picks up new "Was the show" marks
+        self._seed_inbox()
 
     def _get(self, path):
         req = urllib.request.Request(self.web + path, headers={"Accept": "application/json",
@@ -1312,7 +1327,8 @@ class Service:
 
     def _write_trace(self):
         with self.trace_lock:
-            rows, self.trace_rows = self.trace_rows, []
+            rows = list(self.trace_rows)
+            self.trace_rows.clear()
         if not rows:
             return
         try:
@@ -1341,8 +1357,7 @@ class Service:
                            "used": J.FEATURE in self.models[self.engine].get("features", [])},
                  "prints": self.prints.summary(), "prints_log": list(self.prints_log)[-30:],
                  "overlays": self.overlays.summary(),
-                 "library": {"seed": len(self.library.seed), "learnt": len(self.library.learnt),
-                             "known": sum(v[0] >= T.KNOWN_MIN for v in self.library.learnt.values())},
+                 "library": self.library.summary(),
                  "inputs": [s.describe() for s in sessions]}
         tmp = self.state_path.with_name(".admute-state.tmp")
         try:

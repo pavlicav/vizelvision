@@ -219,6 +219,9 @@ class MasterMedia:
         publisher.set_property("location", rtsp_url)
         publisher.get_static_pad("sink_1").set_property("payloader", gst.ElementFactory.make("rtpmp4gpay"))
         self.selectors = [self.pipeline.get_by_name(kind) for kind in ("video", "audio")]
+        self._selectors = {"video": self.selectors[0], "audio": self.selectors[1]}
+        self._delayed = {kind: self.pipeline.get_by_name("delayed_" + kind) for kind in ("video", "audio")}
+        self._live_captions = self.pipeline.get_by_name("live_captions")
         self.lock = threading.Lock()
         self.tracks = {kind: {"buffers": 0, "last_at": 0., "last_pts": None, "backwards": 0}
                        for kind in ("video", "audio")}
@@ -320,7 +323,7 @@ class MasterMedia:
     def _route_probe(self, pad, info, kind):
         buffer = info.get_buffer()
         if buffer is not None:
-            selector = self.pipeline.get_by_name(kind)
+            selector = self._selectors[kind]
             active = selector.get_property('active-pad')
             slot = int(active.get_name().rsplit('_', 1)[-1]) if active else 0
             decoder = self.input_decoders.get(slot)
@@ -399,7 +402,7 @@ class MasterMedia:
             with self.route_lock:
                 self.frame_history.append((due, pts, route, replaced))
         buffer.pts, buffer.dts, buffer.duration = due, gst.CLOCK_TIME_NONE, duration
-        self.pipeline.get_by_name('delayed_' + kind).emit('push-buffer', buffer)
+        self._delayed[kind].emit('push-buffer', buffer)
 
     def _present_frame(self, _pad, info):
         buffer = info.get_buffer()
@@ -452,7 +455,7 @@ class MasterMedia:
 
     def _caption_overlay(self, text):
         if text != self.caption_text:
-            overlay = self.pipeline.get_by_name('live_captions')
+            overlay = self._live_captions
             overlay.set_property('text', escape(text))
             overlay.set_property('silent', not bool(text))
             self.caption_text = text

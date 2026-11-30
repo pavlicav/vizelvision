@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 import copy
+import gzip
 import hmac
 import json
 import re
@@ -228,14 +229,34 @@ def handler_factory(
         return {'settings': settings, 'worker': worker, 'on_air': on_air, 'delay': delay,
                 'detector': detector, 'detector_stale': stale, 'labels': labels}
 
+    admute_known_cache: list = [None]   # [(mtime_ns, size, ino), payload, raw_bytes, gz_bytes, etag]
+
+    def admute_known_bundle():
+        """Cached (payload, raw_bytes, gz_bytes, etag) for /v1/admute/known."""
+        path = admute_dir / 'admute-prints.json'
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return {'updated': None, 'clips': []}, b'{\n  "clips": [],\n  "updated": null\n}\n', None, None
+        hit = admute_known_cache[0]
+        if hit is not None and hit[0] == sig:
+            return hit[1], hit[2], hit[3], hit[4]
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {'updated': None, 'clips': []}, b'{\n  "clips": [],\n  "updated": null\n}\n', None, None
+        clips = sorted(data.get('clips') or [], key=lambda c: -(c.get('last') or 0))
+        payload = {'updated': data.get('updated'), 'clips': clips}
+        raw = json.dumps(payload, separators=(',', ':')).encode('utf-8') + b'\n'
+        gz = gzip.compress(raw, compresslevel=5)
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        admute_known_cache[0] = (sig, payload, raw, gz, etag)
+        return payload, raw, gz, etag
+
     def admute_known():
         """The known-ads database's clips (the sidecar writes admute-prints.json)."""
-        try:
-            data = json.loads((admute_dir / 'admute-prints.json').read_text())
-        except (OSError, ValueError):
-            return {'updated': None, 'clips': []}
-        clips = sorted(data.get('clips') or [], key=lambda c: -(c.get('last') or 0))
-        return {'updated': data.get('updated'), 'clips': clips}
+        return admute_known_bundle()[0]
 
     def admute_forget(data):
         """Forget known clips: queued for the sidecar, which acts within a second."""
@@ -349,13 +370,21 @@ def handler_factory(
                 worker = {'error': status.get('error') or 'The master worker is not running'}
         except Exception as exc:
             worker, on_air = {'error': f'Master is unavailable: {exc}'}, None
+        plays_by_ad: dict[str, list] = {}
+        for p in plays:
+            if p.get('kind', 'ad') == 'ad':
+                aid = p.get('id')
+                if aid is not None:
+                    plays_by_ad.setdefault(aid, []).append(p)
+        since_limits = my_ads_module.limits_since(settings)
         ads = []
         for ad in settings['ads']:
-            mine = [p for p in plays if p.get('kind') == 'ad' and p.get('id') == ad['id']]
+            mine_all = plays_by_ad.get(ad['id'], ())
+            mine = [p for p in mine_all if p.get('kind') == 'ad']
             counted = [p['at'] for p in mine if my_ads_module.played(p)]
             ads.append({**ad, 'present': (my_ads.folder / ad['file']).is_file(),
-                        'allowed': my_ads_module.allowed(ad, plays, now, my_ads_module.limits_since(settings)),
-                        'again': my_ads_module.allowed_again(ad, plays, now, my_ads_module.limits_since(settings)),
+                        'allowed': my_ads_module.allowed(ad, mine_all, now, since_limits),
+                        'again': my_ads_module.allowed_again(ad, mine_all, now, since_limits),
                         'played': {'hour': sum(1 for t in counted if t >= now - 3600),
                                    'day': sum(1 for t in counted if t >= now - 86400), 'week': len(counted),
                                    'last': max((p['at'] for p in mine), default=None)}})
@@ -728,7 +757,31 @@ def handler_factory(
                 elif path == '/v1/admute/recordings':
                     self._json(HTTPStatus.OK, admute_recordings())
                 elif path == '/v1/admute/known':
-                    self._json(HTTPStatus.OK, admute_known())
+                    if not hasattr(self, 'headers'):
+                        self._json(HTTPStatus.OK, admute_known())
+                        return
+                    _, raw, gz, etag = admute_known_bundle()
+                    if etag and self.headers.get('If-None-Match') == etag:
+                        self.send_response(HTTPStatus.NOT_MODIFIED)
+                        self.send_header('ETag', etag)
+                        self.send_header('Cache-Control', 'no-cache')
+                        self.end_headers()
+                        return
+                    use_gz = gz is not None and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+                    body = gz if use_gz else raw
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    if use_gz:
+                        self.send_header('Content-Encoding', 'gzip')
+                        self.send_header('Vary', 'Accept-Encoding')
+                    if etag:
+                        self.send_header('ETag', etag)
+                        self.send_header('Cache-Control', 'no-cache')
+                    else:
+                        self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif path.startswith('/v1/admute/ad/'):
                     body = admute_ad_picture(path[len('/v1/admute/ad/'):])
                     if body is None:

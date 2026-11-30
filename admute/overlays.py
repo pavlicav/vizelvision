@@ -124,6 +124,8 @@ LEARN_EVERY = 60.0
 MIN_SHOW_MAPS = 600       # settled programme maps (5 min) before anything is learnt live
 MIN_AD_MAPS = 60          # settled break maps (30 s) before an overlay can be judged against breaks
 PROMOTE_SHOW = 0.25       # a live overlay counts once up in this share of the programme ...
+FOREIGN_PROMOTE_SHOW = 0.40  # ... higher bar for another channel's overlay to claim a new home
+FOREIGN_QUIET_RATE = 0.02    # a foreign overlay seen less than this after MIN_SHOW_MAPS stops checking
 PROMOTE_AD = 0.03         # ... and at most this share of its breaks ...
 CUT_MIN = 8               # ... and it was up before this many hard cuts ...
 CUT_KEPT = 0.6            # ... and stayed up across this share of them (a set's piece goes with the shot)
@@ -137,6 +139,8 @@ BASE_MIN = 60             # ... judged once there are this many ...
 BASE_SHARE = 0.4          # ... and it no longer counts if its template is up (weakly) in this share of them
 LIVE_PER_CHANNEL = 8      # live overlays kept per channel (the least recently seen go)
 REJECTED_PER_CHANNEL = 20  # rejected places remembered per channel (so they are not proposed again)
+MAX_LIVE_ACTIVE = 40      # global cap on active live overlays across all channels (bounds ephemeral game_pks)
+MAX_LIVE_REJECTED = 100   # global cap on rejected live overlays across all channels
 KINDS = ("score", "network", "channel", "logo", "ad")
 FEATURES = ("ov_score", "ov_logo", "ov_ad")
 SLATE = 5.0               # a slate's ov_ad, in labels: +30 at ov_ad's +6, past the -13 of a slate's learnt music
@@ -220,6 +224,10 @@ class Overlay:
         self._off = (ys + y0) * w + xs + x0
         self._shifts = np.array([dy * w + dx for dy in range(-SLACK, SLACK + 1) for dx in range(-SLACK, SLACK + 1)
                                  if 0 <= x0 + dx and x1 + dx <= w and 0 <= y0 + dy and y1 + dy <= h], np.int64)
+        self._on_idx = np.ascontiguousarray(self._on[None, :] + self._shifts[:, None], np.intp)
+        self._inv_on = 1.0 / len(self._on) if len(self._on) else 0.0
+        self._off_idx = np.ascontiguousarray(self._off[None, :] + self._shifts[:, None], np.intp) if len(self._off) else None
+        self._inv_off = 1.0 / len(self._off) if len(self._off) else 0.0
 
     @property
     def feature(self) -> str:
@@ -234,9 +242,9 @@ class Overlay:
         """How clearly it is up on one picture of its space (bool edges): on rate minus
         off rate, at the best of the shifts within SLACK."""
         flat = picture.ravel()
-        on = flat[self._on[None, :] + self._shifts[:, None]].mean(1)
-        if len(self._off):
-            on = on - flat[self._off[None, :] + self._shifts[:, None]].mean(1)
+        on = flat[self._on_idx].sum(1) * self._inv_on
+        if self._off_idx is not None:
+            on = on - flat[self._off_idx].sum(1) * self._inv_off
         return float(on.max())
 
     def level(self, picture: np.ndarray) -> int:
@@ -275,6 +283,16 @@ class Overlay:
 
 def _slug(channel: str) -> str:
     return channel.lower().replace(" ", "")
+
+
+def _is_game_pk(channel: str | None) -> bool:
+    """Numeric per-game channel IDs (e.g. ESPN/MLB game_pk) never recur on a future broadcast."""
+    return bool(channel) and channel.isdigit()
+
+
+def _primary(ov: Overlay) -> str:
+    """The channel a live overlay was originally learnt on."""
+    return (ov.home[0] if ov.home else ov.channels[0] if ov.channels else "")
 
 
 def at_home(channel: str | None, home: list) -> bool:
@@ -469,12 +487,53 @@ class Library:
                     self.items[ov.id] = ov
                 elif d.get("id") in self.items:          # what happened to a catalogue entry
                     ov = self.items[d["id"]]
-                    ov.status = d.get("status", ov.status)
-                    ov.strikes = int(d.get("strikes", ov.strikes))
+                    cat_status = ov.status
+                    saved_status = d.get("status", ov.status)
+                    saved_strikes = int(d.get("strikes", ov.strikes))
+                    # Recover catalogue pending entries that were previously rejected on a single
+                    # non-matching show without ever taking a real strike while active.
+                    if cat_status == "pending" and saved_status == "rejected" and saved_strikes == 0:
+                        ov.status = "pending"
+                        self.dirty = True
+                    else:
+                        ov.status = saved_status
+                    ov.strikes = saved_strikes
                     ov.note = d.get("note", ov.note)
                     ov.channels = list(d.get("channels") or ov.channels)
                     ov.home = list(dict.fromkeys(ov.home + list(d.get("home") or [])))
                     ov.stats = {**ov.stats, **(d.get("stats") or {})}
+            if self._prune_live():
+                self.dirty = True
+
+    def _prune_live(self, keep_id: str | None = None) -> bool:
+        """Enforce per-primary-channel and global caps on live overlays (lock held)."""
+        removed = False
+        for status, per_ch, global_cap in (("active", LIVE_PER_CHANNEL, MAX_LIVE_ACTIVE),
+                                           ("rejected", REJECTED_PER_CHANNEL, MAX_LIVE_REJECTED)):
+            by_ch: dict[str, list[Overlay]] = collections.defaultdict(list)
+            for o in self.items.values():
+                if o.origin == "live" and o.status == status:
+                    by_ch[_primary(o)].append(o)
+            for mine in by_ch.values():
+                if len(mine) > per_ch:
+                    if status == "active":
+                        mine.sort(key=lambda o: o.stats.get("last", 0))
+                    for old in mine[:len(mine) - per_ch]:
+                        if old.id != keep_id and old.id in self.items:
+                            del self.items[old.id]
+                            removed = True
+            all_live = [o for o in self.items.values() if o.origin == "live" and o.status == status]
+            if len(all_live) > global_cap:
+                if status == "active":
+                    # Ephemeral numeric game_pk entries age out before named-channel overlays.
+                    all_live.sort(key=lambda o: (not _is_game_pk(_primary(o)), o.stats.get("last", 0)))
+                else:
+                    all_live.sort(key=lambda o: (not _is_game_pk(_primary(o)), o.stats.get("last", 0)))
+                for old in all_live[:len(all_live) - global_cap]:
+                    if old.id != keep_id and old.id in self.items:
+                        del self.items[old.id]
+                        removed = True
+        return removed
 
     def watched(self) -> list[Overlay]:
         with self.lock:
@@ -488,14 +547,7 @@ class Library:
         with self.lock:
             self.items[ov.id] = ov
             if ov.origin == "live" and ov.status in ("active", "rejected"):
-                mine = [o for o in self.items.values() if o.origin == "live" and o.status == ov.status
-                        and set(o.channels) == set(ov.channels)]
-                if ov.status == "active":
-                    mine.sort(key=lambda o: o.stats.get("last", 0))
-                keep = LIVE_PER_CHANNEL if ov.status == "active" else REJECTED_PER_CHANNEL
-                for old in mine[:max(0, len(mine) - keep)]:
-                    if old is not ov:
-                        del self.items[old.id]
+                self._prune_live(keep_id=ov.id)
             self.dirty = True
 
     def update(self, oid: str, **changes):
@@ -581,6 +633,8 @@ class Tracker:
                                if ov.space == "edge" and (not ov.channels or channel in ov.channels)]
         for ov in self.lib.watched():
             if ov.side == "show" and not self._at_home(ov):
+                if ov.origin == "live" and _is_game_pk(_primary(ov)):
+                    continue  # ephemeral one-game overlay from another game_pk
                 self.foreign.add(ov.id)
             self._watch(ov, trusted=ov.status == "active" and ov.id not in self.foreign)
 
@@ -608,7 +662,7 @@ class Tracker:
     def see(self, edge_map: np.ndarray, packed: np.ndarray):
         """The next edge map (bool [H, W]) and its packed form."""
         for oid, ov in self.watch.items():
-            if ov.space == "edge":
+            if ov.space == "edge" and oid not in self.distrusted:
                 self.up[oid].append(ov.level(edge_map))
         self.maps.append((self.n["edge"], packed))
         self.n["edge"] += 1
@@ -619,7 +673,7 @@ class Tracker:
         """The next second's picture edges (bool [224, 224], pic_edges), or None where
         there is none (a replay of cached signals): nothing is up then."""
         for oid, ov in self.watch.items():
-            if ov.space == "pic":
+            if ov.space == "pic" and oid not in self.distrusted:
                 self.up[oid].append(0 if picture is None else ov.level(picture))
         self.n["pic"] += 1
 
@@ -760,6 +814,17 @@ class Tracker:
                 self.distrusted[oid] = f"not this channel's: up in {100 * ua / na:.0f}% of its breaks"
             elif nc >= CUT_MIN and kc < CUT_KEPT * nc:
                 self.distrusted[oid] = f"not this channel's: went with the shot at {nc - kc} of {nc} cuts"
+            elif ns >= MIN_SHOW_MAPS and us < FOREIGN_QUIET_RATE * ns:
+                self.distrusted[oid] = "not seen on this channel"
+            elif (ns >= MIN_SHOW_MAPS and na >= MIN_AD_MAPS and nc >= CUT_MIN
+                  and us >= FOREIGN_PROMOTE_SHOW * ns and ua <= PROMOTE_AD * na):
+                self._promote(oid, us / ns, ua / na)
+            return
+        if ov.origin == "catalogue":         # curated pending entry: non-matching show only ignores it here
+            if na >= MIN_AD_MAPS and ua > REJECT_AD * na:
+                self.distrusted[oid] = f"not this programme's: up in {100 * ua / na:.0f}% of breaks"
+            elif nc >= CUT_MIN and kc < CUT_KEPT * nc:
+                self.distrusted[oid] = f"not this programme's: went with the shot at {nc - kc} of {nc} cuts"
             elif (ns >= MIN_SHOW_MAPS and na >= MIN_AD_MAPS and nc >= CUT_MIN
                   and us >= PROMOTE_SHOW * ns and ua <= PROMOTE_AD * na):
                 self._promote(oid, us / ns, ua / na)
@@ -778,7 +843,7 @@ class Tracker:
         ov.stats = {**ov.stats, "show": round(show, 3), "ad": round(ad, 3), "last": round(time.time())}
         if self.channel and self.channel not in ov.channels:
             ov.channels.append(self.channel)
-        if self.channel and self.channel not in ov.home:
+        if self.channel and self.channel not in ov.home and not (_is_game_pk(self.channel) and ov.home):
             ov.home.append(self.channel)
         self.lib.add(ov)
         self.trusted.add(oid)
@@ -870,7 +935,7 @@ class Tracker:
         """Per-session numbers into the library (the page shows them; live overlays age out by them)."""
         for oid in self.trusted:
             c = self.count[oid]
-            if c["show"][0] or c["ad"][0]:
+            if c["show"][1] >= 10 or c["ad"][1] >= 10:
                 self.lib.update(oid, stats={"show": round(c["show"][1] / c["show"][0], 3) if c["show"][0] else None,
                                             "ad": round(c["ad"][1] / c["ad"][0], 3) if c["ad"][0] else None,
                                             "last": round(time.time())}, channel=self.channel)

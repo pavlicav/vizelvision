@@ -12,6 +12,8 @@ import logging
 import threading
 import time
 
+from .programme_delay import retimable
+
 log = logging.getLogger(__name__)
 
 
@@ -70,7 +72,7 @@ class LowRendition:
             if running == gst.CLOCK_TIME_NONE:
                 return
             if running != buffer.pts:
-                buffer = buffer.copy()   # the full output holds this one too: restamp a copy
+                buffer = retimable(gst, buffer)   # own GstBuffer header so restamping never mutates full output
                 buffer.pts, buffer.dts = running, gst.CLOCK_TIME_NONE
         source.emit("push-buffer", buffer)
 

@@ -493,6 +493,17 @@ class SessionSpeechTests(unittest.TestCase):
         self.assertEqual(Service.lookahead(svc, {"lookahead": 3}), 5.0)
         self.assertEqual(Service.lookahead(svc, {"lookahead": 7}), 7.0)
 
+    def test_library_summary_and_housekeeping_step_resilience(self):
+        lib = T.AdLibrary(seed=["zero percent apr on"])
+        lib.learn({("call", "now", "for", "savings")}, now=100.0)
+        lib.learn({("call", "now", "for", "savings")}, now=200.0)
+        self.assertEqual(lib.summary(), {"seed": 1, "learnt": 1, "known": 1})
+        svc = SimpleNamespace()
+        ran = []
+        Service._step(svc, "boom", lambda: (_ for _ in ()).throw(RuntimeError("dict changed")))
+        Service._step(svc, "ok", lambda: ran.append(True))
+        self.assertEqual(ran, [True], "a failing housekeeping step never kills later steps")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -369,6 +369,65 @@ class HomeTests(unittest.TestCase):
         lib.add(label)
         self.assertIn("yttv-sponsored", OV.Tracker(lib, channel="TBS").trusted)
 
+    def test_catalogue_pending_failing_cuts_is_not_permanently_rejected_and_recovers(self):
+        rng = np.random.default_rng(33)
+        ov = overlay_from([logo_on(picture(rng)) for _ in range(60)], kind="score",
+                          id="nbc-snf-score", name="NBC SNF score bug", origin="catalogue",
+                          status="pending", channels=["NBC"], home=["NBC"])
+        lib = OV.Library(catalogue=None)
+        lib.add(ov)
+        tr = OV.Tracker(lib, channel="NBC")
+        for s in range(40):
+            # Up before cut, gone after cut: simulates a non-SNF show on NBC matching transiently.
+            for k in range(2):
+                m = picture(rng)
+                if s % 2 == 0 and k == 1:
+                    logo_on(m)
+                tr.see(m, pack(m))
+            if s >= 2:
+                tr.settle(s - 2, 0, cut=(s - 2) % 2 == 1)
+        self.assertIn("nbc-snf-score", tr.distrusted)
+        self.assertEqual(lib.items["nbc-snf-score"].status, "pending", "catalogue entry stays pending")
+        with tempfile.TemporaryDirectory() as d:
+            cat = os.path.join(d, "overlays.json")
+            saved = os.path.join(d, "admute-overlays.json")
+            with open(cat, "w") as f:
+                json.dump({"overlays": [ov.to_json()]}, f)
+            with open(saved, "w") as f:
+                json.dump({"overlays": [{"id": "nbc-snf-score", "origin": "catalogue", "status": "rejected",
+                                         "strikes": 0, "note": "went with the shot at 7 of 8 cuts"}]}, f)
+            recovered = OV.Library(path=saved, catalogue=cat)
+            self.assertEqual(recovered.items["nbc-snf-score"].status, "pending")
+
+    def test_live_pruning_by_primary_channel_and_quiet_foreign_skip(self):
+        rng = np.random.default_rng(34)
+        lib = OV.Library(catalogue=None)
+        for i in range(OV.LIVE_PER_CHANNEL + 4):
+            ov = overlay_from([logo_on(picture(rng)) for _ in range(20)], kind="logo",
+                              id=f"live-cbs-10-10-{i}", name=f"CBS {i}", origin="live",
+                              channels=["CBS", f"extra-{i}"], home=["CBS"], stats={"last": 100 + i})
+            lib.add(ov)
+        cbs = [o for o in lib.items.values() if o.origin == "live" and o.status == "active"]
+        self.assertEqual(len(cbs), OV.LIVE_PER_CHANNEL)
+        self.assertEqual(min(o.stats["last"] for o in cbs), 104, "oldest live overlays evicted")
+        # Quiet foreign overlay stops checking after MIN_SHOW_MAPS and flush ignores unseen overlays.
+        tr = OV.Tracker(lib, channel="TBS")
+        for s in range(OV.MIN_SHOW_MAPS // 2 + 5):
+            for _ in range(2):
+                m = picture(rng)
+                tr.see(m, pack(m))
+            tr.settle(s, 0)
+        self.assertTrue(all("not seen on this channel" in tr.distrusted[o.id] for o in cbs))
+        before_last = {o.id: o.stats["last"] for o in cbs}
+        tr_home = OV.Tracker(lib, channel="CBS")
+        for s in range(10):
+            for _ in range(2):
+                m = picture(rng)
+                tr_home.see(m, pack(m))
+            tr_home.settle(s, 0)
+        tr_home.flush()
+        self.assertEqual({o.id: o.stats["last"] for o in cbs}, before_last, "unseen overlay does not refresh last")
+
 
 class AdLabelTests(unittest.TestCase):
     def setUp(self):

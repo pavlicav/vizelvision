@@ -170,6 +170,27 @@ class AdMuteApiTests(unittest.TestCase):
         self.assertEqual(self.call('POST', '/v1/admute/label', {'label': 'maybe'})[0], 400)
         self.assertEqual(self.call('POST', '/v1/admute/label', {'label': 'ad', 'evil': 1})[0], 400)
 
+    def test_known_ads_etag_and_gzip(self):
+        import gzip
+        (self.state / 'admute-prints.json').write_text(json.dumps({'updated': 2.0, 'clips': [
+            {'id': 3, 'kind': 'ad', 'last': 10}, {'id': 7, 'kind': 'show', 'last': 20}]}))
+        def get(req_headers):
+            h = object.__new__(self.handler_type)
+            h.path = '/v1/admute/known'
+            h.headers = req_headers
+            h._authorize = lambda: True
+            h._json = Mock()
+            h.send_response, h.send_header, h.end_headers = Mock(), Mock(), Mock()
+            h.wfile = io.BytesIO()
+            h.do_GET()
+            return int(h.send_response.call_args[0][0]), dict(c[0] for c in h.send_header.call_args_list), h.wfile.getvalue()
+        status, headers, body = get({'Accept-Encoding': 'gzip'})
+        self.assertEqual((status, headers.get('Content-Encoding')), (200, 'gzip'))
+        self.assertIn('ETag', headers)
+        self.assertEqual([c['id'] for c in json.loads(gzip.decompress(body))['clips']], [7, 3])
+        status304, _, body304 = get({'If-None-Match': headers['ETag']})
+        self.assertEqual((status304, body304), (304, b''))
+
 
 if __name__ == '__main__':
     unittest.main()

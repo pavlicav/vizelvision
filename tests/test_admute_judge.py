@@ -357,6 +357,18 @@ class SessionTests(unittest.TestCase):
             self.release(s)
             self.assertEqual(asked, [], kw)
 
+    def test_judge_internal_budget_and_extra_leagues(self):
+        for league in ("nhl", "nwsl", "ncaaf"):
+            self.assertIn(league, J.SHOWS)
+        j = J.Judge()
+        j.set_budget(0.50)
+        j.usd = 0.50
+        got = []
+        j.submit(got.append, [(0.0, 4.0, words("buy now", 0.0))], 0, J.SHOWS["nhl"])
+        self.assertEqual(len(got), 1)
+        self.assertTrue(math.isnan(got[0]), "over budget rejected inside Judge without relying on housekeeping")
+        self.assertEqual(len(j.jobs), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

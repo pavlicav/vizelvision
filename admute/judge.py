@@ -141,7 +141,9 @@ JEV_PICTURE_SHOW = ("It belongs to the programme itself: its live action, studio
                     "by\" graphic over the programme's own pictures, and a news tease from the programme's own "
                     "anchors count as the programme.")
 SHOWS = {"mlb": "a live Major League Baseball game broadcast", "nfl": "a live NFL football broadcast",
-         "nba": "a live NBA basketball broadcast", "wnba": "a live WNBA basketball broadcast"}
+         "nba": "a live NBA basketball broadcast", "wnba": "a live WNBA basketball broadcast",
+         "nhl": "a live NHL hockey broadcast", "nwsl": "a live NWSL soccer broadcast",
+         "ncaaf": "a live college football broadcast"}
 
 
 def show(game: dict | None, title: str | None) -> str:
@@ -271,6 +273,7 @@ class Judge:
         self.took_look = collections.deque(maxlen=200)      # ... and a picture
         self.error = None
         self.dropped = self.failed = 0
+        self.budget: float | None = None
         self.day, self.usd, self.calls, self.pictures, self.skipped = self._today(), 0.0, 0, 0, 0
         if self.ledger and self.ledger.exists():
             try:
@@ -305,6 +308,16 @@ class Judge:
             os.replace(tmp, self.ledger)
         except OSError as exc:
             log.warning("cannot keep the judge's spend: %s", exc)
+
+    def set_budget(self, budget: float | None):
+        """Daily spend cap enforced inside the judge itself (defense in depth beside housekeeping)."""
+        with self.cond:
+            self.budget = None if budget is None else float(budget)
+
+    def _over_budget(self) -> bool:
+        with self.cond:
+            self._roll()
+            return self.budget is not None and self.usd >= self.budget
 
     def why_not(self, budget: float) -> str | None:
         """Why no call can be made now (None: they can)."""
@@ -351,11 +364,18 @@ class Judge:
         """``asked``: the question as it came, ("text", chunks, i, what) or ("picture", jpegs,
         what), for Jev (who takes it in its own form)."""
         with self.cond:
-            self.jobs.append((time.monotonic(), done, system, content, effort, asked))
-            while len(self.jobs) > BACKLOG:
-                self.jobs.popleft()[1](math.nan)
-                self.dropped += 1
-            self.cond.notify()
+            self._roll()
+            if self.budget is not None and self.usd >= self.budget:
+                over = True
+            else:
+                over = False
+                self.jobs.append((time.monotonic(), done, system, content, effort, asked))
+                while len(self.jobs) > BACKLOG:
+                    self.jobs.popleft()[1](math.nan)
+                    self.dropped += 1
+                self.cond.notify()
+        if over:
+            done(math.nan)
 
     def run(self, stopping: threading.Event):
         self.stopping = stopping
@@ -372,6 +392,8 @@ class Judge:
                 if time.monotonic() - queued > STALE:
                     with self.cond:
                         self.dropped += 1
+                elif self._over_budget():
+                    pass
                 else:
                     began = time.monotonic()
                     if kind == "text" and self.reader_why() is None:

@@ -351,6 +351,17 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(([a['name'] for a in view['ads']], (self.store.folder / ad(2)['file']).exists()), (['Ad 1'], False))
         self.assertEqual(self.call('DELETE', f'/v1/my-ads/ads/{ad(2)["id"]}')[0], 400)
 
+    def test_incremental_plays_cache_tracks_appends_and_read_cache_isolates_mutations(self):
+        now = time.time()
+        self.store.save({'ads': [ad(1)]})
+        s1 = self.store.read()
+        s1['ads'][0]['name'] = 'MUTATED'
+        self.assertEqual(self.store.read()['ads'][0]['name'], 'Ad 1', 'cached read returns an isolated copy')
+        my_ads.append_play(self.store.plays_path, {'kind': 'ad', 'id': ad(1)['id'], 'at': now - 60, 'counted': True})
+        self.assertEqual(len(self.store.plays(now - 3600)), 1)
+        my_ads.append_play(self.store.plays_path, {'kind': 'ad', 'id': ad(1)['id'], 'at': now - 10, 'counted': True})
+        self.assertEqual(len(self.store.plays(now - 3600)), 2, 'incremental cache picks up appended lines')
+
 
 # ---------------------------------------------------------------- the break, on master
 
