@@ -928,6 +928,18 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(len(sig.pics), len(sig.emb))
         self.assertNotIn("pic", sig.snapshot(), "replay caches stay as they were")
 
+    def test_detector_trim_bounds_memory_and_keeps_deciding(self):
+        det = D.Detector(self.model(), overlays=self.library())
+        src = D.ArraySource(self.sig(seconds=1000, bug_until=400))
+        for edge in range(10, 1000, 10):
+            det.update(src, float(edge))
+            det.decide(max(0.0, edge - 10.0), float(edge - 3.0))
+        before_cuts = len(det.cuts)
+        det.trim(990.0)
+        self.assertLess(len(det.cuts), before_cuts, "frozen Viterbi prefix trimmed")
+        segs = det.decide(985.0, 990.0, settle=False)
+        self.assertTrue(segs and all(0.0 <= sg.p_ad <= 1.0 for sg in segs))
+
 
 class CatalogueTests(unittest.TestCase):
     def test_the_shipped_catalogue(self):

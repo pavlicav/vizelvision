@@ -252,6 +252,7 @@ class PrintDB:
         self.dirty = False
         self.version = 0
         self._views = {}
+        self._script_views: dict[int, dict] = {}
         self.seeds: list[str] = []       # seeds merged (tags)
         if path and os.path.exists(path):
             self.load(path)
@@ -264,6 +265,7 @@ class PrintDB:
         self.clips = {int(k): v for k, v in meta["clips"].items()}
         self.next_id = int(meta.get("next_id", max(self.clips, default=0) + 1))
         self.seeds = list(meta.get("seeds", []))
+        self._script_views.clear()
         self.version += 1
 
     def save(self, path=None):
@@ -275,7 +277,7 @@ class PrintDB:
             meta = json.dumps({"clips": self.clips, "next_id": self.next_id, "seeds": self.seeds})
             self.dirty = False
         tmp = path + ".tmp.npz"
-        np.savez_compressed(tmp, h=h, off=off, clip=clip, meta=np.array(meta))
+        np.savez(tmp, h=h, off=off, clip=clip, meta=np.array(meta))
         os.replace(tmp, path)
 
     def merge_seed(self, seed: "PrintDB", tag: str) -> int:
@@ -317,11 +319,19 @@ class PrintDB:
             self.next_id += 1
             self.clips[cid] = {"kind": kind, "breaks": 1, "first": time.time(), "last": time.time(), **meta}
             h = np.asarray(h, np.uint32)
-            allh = np.concatenate([self.h, h])
-            order = np.argsort(allh, kind="stable")
-            self.h = allh[order]
-            self.off = np.concatenate([self.off, np.asarray(off, np.float32)])[order]
-            self.clip = np.concatenate([self.clip, np.full(len(h), cid, np.uint32)])[order]
+            off = np.asarray(off, np.float32)
+            if len(h):
+                order = np.argsort(h, kind="stable")
+                hs, offs = h[order], off[order]
+                if len(self.h):
+                    pos = np.searchsorted(self.h, hs, side="right")
+                    self.h = np.insert(self.h, pos, hs)
+                    self.off = np.insert(self.off, pos, offs)
+                    self.clip = np.insert(self.clip, pos, np.full(len(hs), cid, np.uint32))
+                else:
+                    self.h, self.off = hs, offs
+                    self.clip = np.full(len(hs), cid, np.uint32)
+            self._script_views.pop(cid, None)
             self.dirty = True
             self.version += 1
             self._trim(kind)
@@ -338,6 +348,7 @@ class PrintDB:
         rows = self.clip != cid
         self.h, self.off, self.clip = self.h[rows], self.off[rows], self.clip[rows]
         self.clips.pop(cid, None)
+        self._script_views.pop(cid, None)
         self.dirty = True
         self.version += 1
 
@@ -408,6 +419,7 @@ class PrintDB:
             rest = [w for w in sc["words"] if not a <= w[0] < b]
             c["script"] = {"words": sorted(rest + new, key=lambda w: w[0]), "cover": _union(sc["cover"] + [[a, b]]),
                            "from": how, "at": round(time.time())}
+            self._script_views.pop(cid, None)
             self.dirty = True
             self.version += 1
             return True
@@ -455,15 +467,20 @@ class PrintDB:
     def catalogue(self) -> list:
         """Every clip's description, for the page (no landmarks)."""
         with self.lock:
-            n = {}
-            for cid in self.clip.tolist():
-                n[cid] = n.get(cid, 0) + 1
-            return [{"id": cid, "kind": c["kind"], "known": self.known(cid), "breaks": c.get("breaks", 1),
-                     "need": c.get("need", self.KNOWN_BREAKS), "spot": c.get("spot") or ("spot" if c.get("need") else None),
-                     "first": round(c.get("first", 0)), "last": round(c.get("last", 0)), "dur": c.get("dur"),
-                     "src": c.get("src"), "seed": c.get("seed"), "hashes": n.get(cid, 0), "name": c.get("name"),
-                     **script_view(c)}
-                    for cid, c in self.clips.items()]
+            counts = np.bincount(self.clip) if len(self.clip) else np.zeros(0, np.int64)
+            clen = len(counts)
+            out = []
+            for cid, c in self.clips.items():
+                sv = self._script_views.get(cid)
+                if sv is None:
+                    sv = self._script_views[cid] = script_view(c)
+                out.append({"id": cid, "kind": c["kind"], "known": self.known(cid), "breaks": c.get("breaks", 1),
+                            "need": c.get("need", self.KNOWN_BREAKS),
+                            "spot": c.get("spot") or ("spot" if c.get("need") else None),
+                            "first": round(c.get("first", 0)), "last": round(c.get("last", 0)), "dur": c.get("dur"),
+                            "src": c.get("src"), "seed": c.get("seed"),
+                            "hashes": int(counts[cid]) if cid < clen else 0, "name": c.get("name"), **sv})
+            return out
 
     def summary(self):
         with self.lock:
@@ -521,6 +538,16 @@ class PrintEvidence:
         self._flush()
         i, j = np.searchsorted(self.t, a), np.searchsorted(self.t, b)
         return self.t[i:j], self.h[i:j]
+
+    def trim(self, before: float):
+        """Drop raw landmarks older than ``before`` once they are no longer needed for learning."""
+        if before <= 0:
+            return
+        self._flush()
+        if len(self.t) and self.t[0] < before:
+            i = int(np.searchsorted(self.t, before))
+            if i >= 4000:
+                self.t, self.h = self.t[i:].copy(), self.h[i:].copy()
 
     def features(self, s: int, blacks=()) -> dict:
         """Evidence for second s from the landmarks around it, never across a black seam:

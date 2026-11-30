@@ -248,6 +248,20 @@ class WindowTests(unittest.TestCase):
         for (a0, a1, _), (b0, b1, _) in zip(chunks, chunks[1:]):
             self.assertEqual(a1, b0, "the chunks are contiguous")
 
+    def test_live_short_windower_commits_every_word_once_and_contiguously(self):
+        said = words_at(" ".join(f"w{i}" for i in range(60)), 0.3)
+        windows = W.Windower(W.LIVE_WINDOW, W.LIVE_STEP, W.LIVE_GUARD)
+        committer, fake, chunks = W.Committer(), FakeWhisper(said), []
+        for i in range(310):
+            for t0, audio, upto in windows.push(i * 0.1, np.full(1600, 0.1, np.float32)):
+                chunks.append(committer.take(t0, upto, fake(None, audio, t0)))
+        for t0, audio, upto in windows.flush():
+            chunks.append(committer.take(t0, upto, fake(None, audio, t0)))
+        got = [w[2] for _, _, ws in chunks for w in ws]
+        self.assertEqual(got, [w[2] for w in said])
+        for (a0, a1, _), (b0, b1, _) in zip(chunks, chunks[1:]):
+            self.assertEqual(a1, b0, "live short chunks stay contiguous")
+
     def test_a_gap_gives_the_held_back_words_and_starts_over(self):
         said = words_at("one two three four five", 4.5) + words_at("six seven eight", 12.5)
         chunks = self.stream(10, FakeWhisper(said, jitter=0.0), gap_at=7.0, gap=5.0)
@@ -304,9 +318,9 @@ class SpeechLaneTests(unittest.TestCase):
         sp = self.service_mod.Speech(self.svc)
         a, _ = self.session()
         b, _ = self.session()
-        for i in range(4):
-            sp.submit(a, 1, 4.0 * i, np.zeros(16), 4.0 * i + 3)
-        sp.submit(b, 1, 0.0, np.zeros(16), 3.0)
+        for i in range(self.service_mod.SPEECH_BACKLOG + 2):
+            sp.submit(a, 1, 2.0 * i, np.zeros(16), 2.0 * i + 1.25)
+        sp.submit(b, 1, 0.0, np.zeros(16), 1.25)
         self.assertEqual(sp.dropped, 2, "a slow input drops its own oldest windows ...")
         self.assertEqual(len(sp.lanes[b].jobs), 1, "... and never another input's")
         first = sp._next()
@@ -405,13 +419,14 @@ class SessionSpeechTests(unittest.TestCase):
         piece = np.zeros(1600, np.float32)
         for i in range(130):                       # 13 s in 0.1 s buffers
             s._hear(i / 10, piece)
-        # (session, gen, window start, audio, words given up to)
+        # (session, gen, window start, audio, words given up to) -- live 6 s / 2 s / 0.75 s grid
         self.assertEqual([(round(c[2], 2), len(c[3]) / W.RATE, round(c[4], 2)) for c in sent],
-                         [(0.0, 4.0, 3.0), (0.0, 8.0, 7.0), (4.0, 8.0, 11.0)])
+                         [(0.0, 2.0, 1.25), (0.0, 4.0, 3.25), (0.0, 6.0, 5.25),
+                          (2.0, 6.0, 7.25), (4.0, 6.0, 9.25), (6.0, 6.0, 11.25)])
         for i in range(150, 200):                  # a gap: the last window gives all it held back ...
             s._hear(i / 10, piece)
-        self.assertEqual((round(sent[3][2], 2), round(sent[3][4], 2)), (8.0, 13.0))
-        self.assertEqual((round(sent[4][2], 2), round(sent[4][4], 2)), (15.0, 18.0), "... and a new run starts")
+        self.assertEqual((round(sent[6][2], 2), round(sent[6][4], 2)), (8.0, 13.0))
+        self.assertEqual((round(sent[7][2], 2), round(sent[7][4], 2)), (15.0, 16.25), "... and a new run starts")
         gen = sent[0][1]
         s.heard(gen, 0.0, 3.0, [[1.0, 1.3, "hello"]])
         s._reset()

@@ -38,6 +38,7 @@ once. This is its causal form. Everything here uses only media that has arrived:
 """
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -64,6 +65,7 @@ MIN_OVERLAY_PIECE = 50   # pixels of outline (320x180) for a piece to count as a
                          # (wide pieces count too: leaving them out on 10/5 cost TBS its game strip,
                          # and returns from breaks came late)
 MEMORY = 2700.0           # programme memory: 45 min ...
+AD_MEMORY = 10800.0       # ad embedding memory: 3 h (bounds live RAM and ad_match matmul)
 FAR = 180.0               # ... but not the last 3 min
 MIN_MEMORY = 120          # seconds of memory before recurrence says anything
 FINAL_LAG = 60.0          # a second's label is settled (for the memories) this long after
@@ -137,10 +139,22 @@ class Grow:
     def extend(self, rows):
         if not len(rows):
             return
+        w = rows.shape[1]
+        if self.n == 0 and w != self.buf.shape[1]:
+            self.buf = np.zeros((max(1024, len(rows)), w), np.float32)
         while self.n + len(rows) > len(self.buf):
             self.buf = np.concatenate([self.buf, np.zeros_like(self.buf)])
         self.buf[self.n:self.n + len(rows)] = rows
         self.n += len(rows)
+
+    def trim_prefix(self, k: int):
+        if k <= 0:
+            return
+        k = min(k, self.n)
+        rem = self.n - k
+        if rem:
+            self.buf[:rem] = self.buf[k:self.n]
+        self.n = rem
 
     @property
     def a(self) -> np.ndarray:
@@ -279,6 +293,11 @@ class Detector:
         self.emb_raw = Grow(1000)
         self.cen = Grow(1000)                   # centred, unit-length embeddings
         self.hist = Grow(64)
+        self._emb_offset = 0                    # absolute second index of row 0 in emb_raw/cen/hist
+        self._ad_raw = Grow(1000)               # compact ring of settled ad embeddings (up to AD_MEMORY)
+        self._ad_cen = Grow(1000)
+        self._ad_sec: list[int] = []
+        self._ad_synced = 0
         self.emb_sum = None
         self.label: list[int] = []              # settled label per second (-1 unknown)
         self.lp_ad: list[float] = []            # per-second log P(evidence | ad), show
@@ -403,6 +422,27 @@ class Detector:
                     self.cum_ad[k + 1] = self.cum_ad[k] + self.lp_ad[k]
                     self.cum_show[k + 1] = self.cum_show[k] + self.lp_show[k]
 
+    def _sync_ad_ring(self, mu: np.ndarray, up_to: int, cutoff: int):
+        """Sync newly settled ad seconds into the compact ad ring and evict expired ones."""
+        end = min(up_to, self.settled)
+        if end > self._ad_synced:
+            new_secs = [k for k in range(self._ad_synced, end)
+                        if self.label[k] == 1 and k >= self._emb_offset]
+            if new_secs:
+                idxs = [k - self._emb_offset for k in new_secs]
+                raws = self.emb_raw.a[idxs]
+                cens = self.cen.a[idxs]
+                self._ad_raw.extend(raws)
+                self._ad_cen.extend(cens)
+                self._ad_sec.extend(new_secs)
+            self._ad_synced = end
+        if self._ad_sec and self._ad_sec[0] < cutoff:
+            drop = bisect.bisect_left(self._ad_sec, cutoff)
+            if drop >= 256:
+                self._ad_raw.trim_prefix(drop)
+                self._ad_cen.trim_prefix(drop)
+                del self._ad_sec[:drop]
+
     def _second_features(self, s: int):
         self._revise_overlays(s - 1)
         bug = self.bug_scores[2 * s:2 * s + 2]
@@ -415,29 +455,37 @@ class Detector:
         first = max(int(since), s - 14)
         self.feats["cut_rate"].append(float(np.mean(self.cutc[first:s + 1])))
 
-        e = self.emb_raw.a[s]
+        off = self._emb_offset
+        idx = s - off
+        e = self.emb_raw.a[idx]
         self.emb_sum = e.astype(np.float64) if self.emb_sum is None else self.emb_sum + e
         mu = (self.emb_sum / (s + 1)).astype(np.float32)
         x = e - mu
         x = x / (np.linalg.norm(x) + 1e-9)
         self.cen.extend(x[None])
         if s and s % RECENTER == 0:           # re-centre the memory on today's mean
-            c = self.emb_raw.a[: s + 1] - mu
-            self.cen.buf[: s + 1] = c / (np.linalg.norm(c, axis=1, keepdims=True) + 1e-9)
+            c = self.emb_raw.a[: idx + 1] - mu
+            self.cen.buf[: idx + 1] = c / (np.linalg.norm(c, axis=1, keepdims=True) + 1e-9)
+            if len(self._ad_raw):
+                ac = self._ad_raw.a - mu
+                self._ad_cen.buf[: len(self._ad_raw)] = ac / (np.linalg.norm(ac, axis=1, keepdims=True) + 1e-9)
         cen, hist_all = self.cen.a, self.hist.a
-        lo, hi = max(0, int(s - MEMORY)), max(0, int(s - FAR))
+        lo, hi = max(off, int(s - MEMORY)), max(off, int(s - FAR))
         rec = col = am = math.nan
         if hi > lo:
             show = np.array(self.label[lo:hi], np.int8) == 0
             n = int(show.sum())
             if n >= MIN_MEMORY:
-                rec = math.log(float(((cen[lo:hi] @ x > 0.6) & show).sum()) / n + 0.002)
-                col = math.log(float(((hist_all[lo:hi] @ hist_all[s] > 0.8) & show).sum()) / n + 0.002)
+                rec = math.log(float(((cen[lo - off:hi - off] @ x > 0.6) & show).sum()) / n + 0.002)
+                col = math.log(float(((hist_all[lo - off:hi - off] @ hist_all[idx] > 0.8) & show).sum()) / n + 0.002)
         h = max(0, s - 60)
         if h:
-            ads = np.array(self.label[:h], np.int8) == 1
-            if ads.any():
-                am = float((cen[:h] @ x)[ads].max())
+            self._sync_ad_ring(mu, h, int(s - AD_MEMORY))
+            if self._ad_sec:
+                lo_ad = bisect.bisect_left(self._ad_sec, int(s - AD_MEMORY))
+                hi_ad = bisect.bisect_left(self._ad_sec, h)
+                if hi_ad > lo_ad:
+                    am = float((self._ad_cen.a[lo_ad:hi_ad] @ x).max())
         self.feats["recurrence"].append(rec)
         if not math.isnan(rec):
             self.warm_from = min(self.warm_from, s)
@@ -673,21 +721,28 @@ class Detector:
         """P(ad) for each piece of (frm, to] (the stretch about to air), from all
         evidence up to the edge. Also settles the label of seconds FINAL_LAG old."""
         weak = 0.0
-        # Tail: frozen cut points, then provisional ones up to the edge.
+        # Only copy the frozen suffix needed for the backward pass, plus provisional tail.
+        lo_t = min(frm, self.edge_t - FINAL_LAG) if settle else frm
+        if settle and self.settled <= min(int(self.edge_t - FINAL_LAG), len(self.label) - 1):
+            lo_t = min(lo_t, self.settled + 0.5)
+        base = max(0, bisect.bisect_right(self.cuts, lo_t) - 1)
+        if self.fwd:
+            base = min(base, len(self.fwd) - 1)
+        else:
+            base = 0
         tail_pts = self._cut_points(self.frozen_to, self.edge_t, self.pending)
-        cuts = list(self.cuts) + [t for t, _ in tail_pts] + [self.edge_t]
-        kinds = list(self.cut_kind) + [k for _, k in tail_pts]
-        fwd = list(self.fwd)
+        cuts = self.cuts[base:] + [t for t, _ in tail_pts] + [self.edge_t]
+        kinds = self.cut_kind[base:] + [k for _, k in tail_pts]
+        fwd = self.fwd[base:]
         for j in range(len(fwd), len(cuts) - 1):
             a, b = cuts[j], cuts[j + 1]
-            if j == 0:
+            if base == 0 and j == 0:
                 first = (self._seg(a, b, 0), self._seg(a, b, 1) - self.m["start_ad"])
                 fwd.append((first[0] - max(first), first[1] - max(first)))
             else:
                 fwd.append(self._forward_step(fwd[-1], a, b, kinds[j], weak))
         # Backward from the edge down to the earliest segment we need.
-        lo_t = min(frm, self.edge_t - FINAL_LAG) if settle else frm
-        j_lo = max(0, int(np.searchsorted(cuts, lo_t, "right")) - 1)
+        j_lo = max(0, bisect.bisect_right(cuts, lo_t) - 1)
         bwd = {len(fwd) - 1: (0.0, 0.0)}
         for j in range(len(fwd) - 2, j_lo - 1, -1):
             nb = bwd[j + 1]
@@ -708,7 +763,7 @@ class Detector:
         if settle:
             s_final = min(int(self.edge_t - FINAL_LAG), len(self.label) - 1)
             for s in range(self.settled, s_final + 1):
-                j = int(np.searchsorted(cuts, s + 0.5, "right")) - 1
+                j = bisect.bisect_right(cuts, s + 0.5) - 1
                 if j_lo <= j < len(fwd):
                     self.label[s] = int(p_ad(j) > 0.5)
                 elif 0 <= j < len(fwd):               # older than this tick's backward pass
@@ -723,7 +778,7 @@ class Detector:
             self.settled = max(self.settled, s_final + 1)
         out = []
         bug_here = self.overlays.score_here()
-        j = max(0, int(np.searchsorted(cuts, frm, "right")) - 1)
+        j = max(0, bisect.bisect_right(cuts, frm) - 1)
         while j < len(fwd) and cuts[j] < to:
             a, b = max(cuts[j], frm), min(cuts[j + 1], to)
             if b > a:
@@ -776,7 +831,28 @@ class Detector:
         return self.seams + self.pending
 
     def trim(self, before: float):
-        """Live: forget evidence not needed any more (bounded memory)."""
-        # The memories need MEMORY of embeddings and ~3 h of ad seconds; the forward
-        # pass needs nothing old. Kept simple for now: replay runs whole tapes.
-        pass
+        """Live: forget old embeddings, Viterbi history, overlay traces, and raw landmarks
+        so multi-day runs keep flat memory."""
+        # Keep MEMORY + 600 s in emb_raw/cen/hist (settled ad embeddings live in _ad_raw/_ad_cen).
+        emb_keep = int(before - MEMORY - 600)
+        if emb_keep >= self._emb_offset + 600 and emb_keep < self.settled:
+            # Ensure ad ring has ingested everything before we discard it from emb_raw.
+            mu = (self.emb_sum / max(1, len(self.lp_ad))).astype(np.float32) if self.emb_sum is not None else np.zeros(1, np.float32)
+            self._sync_ad_ring(mu, emb_keep, int(before - AD_MEMORY))
+            drop = emb_keep - self._emb_offset
+            self.emb_raw.trim_prefix(drop)
+            self.cen.trim_prefix(drop)
+            self.hist.trim_prefix(drop)
+            self._emb_offset += drop
+        # Trim frozen Viterbi prefix well behind settled and frozen_to.
+        cut_keep = min(before - 180.0, self.frozen_to - 120.0, float(self.settled) - 30.0)
+        if len(self.fwd) > 600 and cut_keep > self.cuts[0]:
+            k = bisect.bisect_right(self.cuts, cut_keep) - 1
+            if k >= 300 and k < len(self.fwd):
+                del self.cuts[:k], self.cut_kind[:k], self.fwd[:k]
+        # Keep 1 h of frozen seams (for _uses_black and learn_break/learn_game).
+        seam_keep = before - 3600.0
+        if len(self.seams) > 200 and self.seams[0].t < seam_keep:
+            self.seams = [sm for sm in self.seams if sm.t >= seam_keep]
+        self.overlays.trim(before - 180.0)
+        self.prints.trim(before - 1800.0)

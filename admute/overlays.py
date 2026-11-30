@@ -940,6 +940,20 @@ class Tracker:
                                             "ad": round(c["ad"][1] / c["ad"][0], 3) if c["ad"][0] else None,
                                             "last": round(time.time())}, channel=self.channel)
 
+    def trim(self, before: float):
+        """Drop per-sample up-history older than input time ``before`` (bounds live RAM)."""
+        if before <= 0:
+            return
+        cut = {"edge": int(before * F.EDGE_HZ), "pic": int(before)}
+        for oid, ov in self.watch.items():
+            drop = cut[ov.space] - self.first[oid]
+            if drop >= 120:
+                arr = self.up[oid]
+                drop = min(drop, len(arr))
+                if drop:
+                    del arr[:drop]
+                    self.first[oid] += drop
+
 
 # ---------------------------------------------------------------- tools
 def _labels_per_map(truth: dict, n: int) -> np.ndarray:

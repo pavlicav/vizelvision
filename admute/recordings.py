@@ -28,6 +28,11 @@ State: admute-recordings.json beside the master socket (the page reads it).
 """
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import argparse
 import json
 import os

@@ -48,6 +48,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -74,10 +76,12 @@ TRACE_BYTES = 5_000_000    # admute-trace.jsonl (what the detector weighed each 
                            # diagnose a miss) rolls over to admute-trace.1.jsonl past this
 DRIFT = 0.001              # the wall-clock mapping may creep later by this much per second
 MARGIN = 1.0               # seconds between a decision and its audio leaving master's delay (admute_link.MARGIN)
-SPEECH_BACKLOG = 2         # windows waiting for Whisper per input; older ones are dropped (their seconds freeze soon)
+SPEECH_BACKLOG = 3         # windows waiting for Whisper per input; older ones are dropped (their seconds freeze soon)
 SPEECH_WORKERS = 2         # inputs transcribed at once (one model; bigger models: one at a time, for memory)
-SPEECH_THREADS = 1         # threads per transcription. 2 bought nothing on 10/4 (3.0 s a window either way:
-                           # the box is saturated) and leaned on master's hyperthreads
+SPEECH_THREADS = 4         # threads per transcription (Xeon 14c/28t: 3x faster Whisper, real-time small.en capable)
+CLIP_THREADS = 4           # ONNX threads for CLIP ViT-B/32 INT8 (~44 ms vs 134 ms at 1 thread)
+EMBED_THREADS = 2          # ONNX threads for MobileNetV2 embeddings
+RGB_BACKLOG = 32           # pending 1 fps RGB frames off the socket read thread
 SPEECH_RETRY = 600.0       # a model that would not load is tried again after this long
 LEARN_AFTER = 600.0        # a break's wording joins the ad library this long after it ends (time to mark it)
 JUMP_BACK, JUMP_AHEAD = SECOND // 2, 10 * SECOND   # a frame this far off its kind's timeline is off it
@@ -101,11 +105,12 @@ class Source:
         self.session = session
 
     def chunks(self, i, edge):
-        return self.speech[i:]
+        off = self.session.speech_since if self.session is not None else 0
+        return self.speech[max(0, i - off):]
 
     def landmarks(self, i, edge):
         s = self.session
-        return s.landmarks[i:], s.print_known
+        return s.landmarks[max(0, i - s.landmarks_since):], s.print_known
 
     def frames(self, a, t_end):
         s = self.sig
@@ -203,14 +208,16 @@ class Session:
                                     scorer=self.service.score if self.engine == "new" else None)
         self.gen += 1                # Whisper results for an earlier timeline are dropped
         self.speech = []             # [(t0, t1, words)] transcribed, in order
+        self.speech_since = 0        # absolute chunk index of self.speech[0]
         self.judged = {}             # second -> llm_judge (the judge's logit), as answers come
         self.judging = {}            # chunk index (or ("picture", s)) -> its first second, while its judge is asked
         self.judge_wait = []         # chunks heard, waiting for the detector to have their words (_judge_ready)
         self.pictured = {}           # second -> llm_picture (Haiku's logit for the pictures), as answers come
         self.picture_at = -math.inf  # the last second whose pictures were sent
-        self.windows = W.Windower()  # the sound, cut into Whisper's windows
+        self.windows = W.Windower(W.LIVE_WINDOW, W.LIVE_STEP, W.LIVE_GUARD)  # overlapping 6 s/2 s live windows
         self.words_sent = 0          # chunks of self.speech whose words went to master (live captions)
         self.landmarks = []          # [(t, hash)] from the fingerprinter, in order
+        self.landmarks_since = 0     # absolute landmark index of self.landmarks[0]
         self.print_known = None      # landmarks are complete before this input time
         self.printer = None
         self.src = Source(self.sig, self.speech, self)
@@ -303,9 +310,12 @@ class Session:
         if kind == b"G" and len(payload) == proto.GRAY_W * proto.GRAY_H:
             sig.push_gray(np.array([t]), np.frombuffer(payload, np.uint8).reshape(1, proto.GRAY_H, proto.GRAY_W))
         elif kind == b"R" and len(payload) == proto.RGB_SIDE * proto.RGB_SIDE * 3:
-            rgb = np.frombuffer(payload, np.uint8).reshape(1, proto.RGB_SIDE, proto.RGB_SIDE, 3)
-            sig.push_rgb(np.array([t]), rgb)
-            self.service.frames.save(self.key, wall, rgb[0])
+            if getattr(self.service, "_rgb_started", False):
+                self.service.submit_rgb(sig, t, bytes(payload), self.key, wall)
+            else:
+                rgb = np.frombuffer(payload, np.uint8).reshape(1, proto.RGB_SIDE, proto.RGB_SIDE, 3)
+                sig.push_rgb(np.array([t]), rgb)
+                self.service.frames.save(self.key, wall, rgb[0])
         elif kind == b"A":
             samples = np.frombuffer(payload[: len(payload) // 4 * 4], np.float32)
             sig.push_audio(t, samples)
@@ -339,7 +349,7 @@ class Session:
             if gen == self.gen:
                 self.speech.append((t0, t1, words))
                 if words and J.FEATURE in self.det.image_features and self.service.judge_ok:
-                    i = len(self.speech) - 1
+                    i = self.speech_since + len(self.speech) - 1
                     recent = [c for c in self.speech[-40:] if c[1] > t1 - J.CONTEXT]
                     self.judging[i] = int(math.floor(t0))       # the detector waits for it
                     self.judge_wait.append((recent, len(recent) - 1, J.show(self.game, self.title), i, t0, t1,
@@ -497,6 +507,15 @@ class Session:
             judge_jobs = self._judge_ready()
             self.sig.trim(edge - 20)
             self.sig.trim_seconds(edge - max(D.TEXT_HOLD, self.lookahead))
+            self.det.trim(edge)
+            drop_sp = min(self.det.n_chunks, self.words_sent) - self.speech_since - 64
+            if drop_sp >= 64:
+                del self.speech[:drop_sp]
+                self.speech_since += drop_sp
+            drop_lm = self.det.n_prints - self.landmarks_since - 500
+            if drop_lm >= 4000:
+                del self.landmarks[:drop_lm]
+                self.landmarks_since += drop_lm
             self.lookahead = self.service.lookahead(self.info)
             self.pol.cfg = self.service.policy_config(self.lookahead, game=bool(self.game), engine=self.engine)
             a = edge - self.lookahead
@@ -713,8 +732,10 @@ class Session:
                "lease": self.pts(self.aired + LEASE_AHEAD), "badge": badge, "p_ad": self.p_ad,
                "why": why, "state": self.state(),
                "speech": bool(self.service.settings.get("speech", True) and self.service.speech.usable)}
-        if self.words_sent < len(self.speech):
-            new, self.words_sent = self.speech[self.words_sent:], len(self.speech)
+        total_speech = self.speech_since + len(self.speech)
+        if self.words_sent < total_speech:
+            new = self.speech[max(0, self.words_sent - self.speech_since):]
+            self.words_sent = total_speech
             msg["words"] = [[self.pts(a), self.pts(b), w] for _, _, ws in new for a, b, w in ws]
         return msg
 
@@ -844,6 +865,9 @@ class Service:
         self.conn_lock = threading.Lock()
         self.stopping = threading.Event()
         self.gates: dict[int, sports.LiveGate] = {}
+        self._rgb_cond = threading.Condition()
+        self._rgb_q: collections.deque = collections.deque()
+        self._rgb_started = False
 
     def lookahead(self, info):
         """How far behind the analysis edge the moment about to air is. Master delays the
@@ -897,8 +921,8 @@ class Service:
                 error = "its model (admute/model_new.json) is missing"
             elif self.scorer is None and self.scorer_error is None:
                 try:
-                    self.scorer = clip.Scorer(threads=1)
-                    log.info("CLIP loaded from %s", clip.MODEL)
+                    self.scorer = clip.Scorer(threads=CLIP_THREADS)
+                    log.info("CLIP loaded from %s (%d threads)", clip.MODEL, CLIP_THREADS)
                 except Exception as exc:
                     self.scorer_error = f"CLIP cannot load: {exc}"[:300]
                     log.warning("%s; the classic detector runs", self.scorer_error)
@@ -1119,9 +1143,34 @@ class Service:
             log.warning("cannot record a label: %s", exc)
 
     # socket ------------------------------------------------------------------
+    def submit_rgb(self, sig, t: float, payload: bytes, key: str, wall: float):
+        """Queue a 1 fps RGB frame for CLIP/embedding/JPEG off the socket read thread.
+        Live TV runs ~20x faster than 1 fps so depth stays 0-1; fast-forward replay bursts
+        backpressure cleanly at RGB_BACKLOG rather than dropping frames."""
+        with self._rgb_cond:
+            while len(self._rgb_q) >= RGB_BACKLOG and not self.stopping.is_set():
+                self._rgb_cond.wait(0.1)
+            self._rgb_q.append((sig, t, payload, key, wall))
+            self._rgb_cond.notify_all()
+
+    def _rgb_worker(self):
+        while not self.stopping.is_set():
+            with self._rgb_cond:
+                if not self._rgb_q:
+                    self._rgb_cond.wait(1)
+                    continue
+                sig, t, payload, key, wall = self._rgb_q.popleft()
+                self._rgb_cond.notify_all()
+            try:
+                rgb = np.frombuffer(payload, np.uint8).reshape(1, proto.RGB_SIDE, proto.RGB_SIDE, 3)
+                sig.push_rgb(np.array([t]), rgb)
+                self.frames.save(key, wall, rgb[0])
+            except Exception:
+                log.exception("RGB frame processing failed for %s", key[:8])
+
     def serve(self):
         from .embed import Embedder
-        self.embed = Embedder(threads=1)
+        self.embed = Embedder(threads=EMBED_THREADS)
         self.choose_engine()
         try:
             self.path.unlink()
@@ -1131,7 +1180,8 @@ class Service:
         server.bind(str(self.path))
         os.chmod(self.path, 0o600)
         server.listen(2)
-        for target in (self._ticker, self._housekeeping) + (self.speech.run,) * SPEECH_WORKERS:
+        self._rgb_started = True
+        for target in (self._ticker, self._housekeeping, self._rgb_worker) + (self.speech.run,) * SPEECH_WORKERS:
             threading.Thread(target=target, daemon=True).start()
         for _ in range(J.THREADS):
             threading.Thread(target=self.judge.run, args=(self.stopping,), daemon=True).start()

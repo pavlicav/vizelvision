@@ -9,9 +9,9 @@ WorkingDirectory=/home/vivian/vizelVision
 # The detector needs numpy and onnxruntime, which the system Python lacks. It is the
 # master's helper, never in its path: stopped or crashed, master leaves the sound alone.
 ExecStart=/home/vivian/miniconda3/bin/python3 -m admute.service --config /home/vivian/vizelVision/config.master.json
-Environment=PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1
+Environment=PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 Nice=10
-CPUQuota=150%
+CPUQuota=500%
 MemoryMax=2G
 Restart=always
 RestartSec=5

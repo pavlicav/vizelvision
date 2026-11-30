@@ -257,11 +257,57 @@ class ReaderTests(Base):
 
 
 @unittest.skipIf(Image is None, "needs PIL")
+class PictureCascadeTests(Base):
+    """Two-stage Jev -> Haiku picture cascade: Jev decides confident frames (~180 ms),
+    escalating only the uncertain band to Haiku."""
+
+    def test_confident_jev_picture_decides_without_haiku(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+            j, to_jev, to_haiku, log = self.judge(d, jev_reply=lambda: jev(0.04, 1500))
+            got = []
+            done = got.append
+            j.submit_picture(done, jpegs(), "a live NFL football broadcast")
+            self.assertTrue(wait(lambda: got and self.lines(log)))
+            self.assertAlmostEqual(got[0], J.pic_on_haikus_scale(0.04))
+            self.assertEqual(to_haiku, [], "confident Jev picture skips Haiku")
+            self.assertEqual(len(to_jev), 1)
+            row = self.lines(log)[0]
+            self.assertEqual((row["kind"], row["cascade"], row["decides"], row["jev"]),
+                             ("picture", True, True, 0.04))
+            st = j.status(1.0)
+            self.assertEqual((st["looks"]["by"], st["looks"]["calls_today"], st["looks"]["jev_calls_today"]),
+                             ("jev+haiku", 1, 1))
+
+    def test_uncertain_jev_picture_escalates_to_haiku(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+            j, to_jev, to_haiku, log = self.judge(d, jev_reply=lambda: jev(0.55, 1500), haiku_reply=lambda: haiku("85"))
+            got = []
+            j.submit_picture(got.append, jpegs(), "the TV programme Jeopardy!")
+            self.assertTrue(wait(lambda: got and self.lines(log)))
+            self.assertEqual(got, [0.85], "uncertain band escalates to Haiku")
+            self.assertEqual((len(to_jev), len(to_haiku)), (1, 1))
+            row = self.lines(log)[0]
+            self.assertEqual((row["decides"], row["jev"], row["haiku"]), (False, 0.55, 0.85))
+            st = j.status(1.0)
+            self.assertEqual((st["looks"]["calls_today"], st["looks"]["jev_calls_today"]), (1, 0))
+
+    def test_failed_jev_picture_falls_back_to_haiku(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+            j, to_jev, to_haiku, log = self.judge(d, jev_reply=OSError("down"), haiku_reply=lambda: haiku("10"))
+            got = []
+            j.submit_picture(got.append, jpegs(), "x")
+            self.assertTrue(wait(lambda: got and self.lines(log)))
+            self.assertEqual((got, len(to_haiku), j.jev_failed), ([0.10], 1, 1))
+
+
+@unittest.skipIf(Image is None, "needs PIL")
 class PictureTests(Base):
-    """Haiku looks; Jev is asked the same afterwards and only written down."""
+    """Legacy Haiku-only pictures (ADMUTE_PICTURE_CASCADE=0) with opt-in Jev shadow (ADMUTE_JEV_SHADOW=1)."""
+
+    SHADOW_ENV = {"ADMUTE_PICTURE_CASCADE": "0", "ADMUTE_JEV_SHADOW": "1"}
 
     def test_haiku_looks_and_jev_is_asked_in_shadow(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, self.SHADOW_ENV, clear=True):
             j, to_jev, to_haiku, log = self.judge(d, jev_reply=lambda: jev(0.7, 1500))
             got = []
 
@@ -298,7 +344,7 @@ class PictureTests(Base):
         self.assertEqual(body["state"], {"programme": "x", "frame": "<<frame 0>>"})
 
     def test_a_failing_shadow_costs_haiku_nothing_and_then_rests(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, self.SHADOW_ENV, clear=True):
             j, to_jev, to_haiku, log = self.judge(d, jev_reply=OSError("down"))
             got, pics = [], jpegs()
             for k in range(J.JEV_PAUSE[0]):
@@ -315,7 +361,7 @@ class PictureTests(Base):
             self.assertEqual(len(to_jev), J.JEV_PAUSE[0], "not asked while resting")
 
     def test_a_slow_shadow_does_not_hold_haikus_answers_back(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, self.SHADOW_ENV, clear=True):
             gate = threading.Event()
 
             def slow():
@@ -331,7 +377,7 @@ class PictureTests(Base):
             self.assertTrue(wait(lambda: len(self.lines(log)) == 6))
 
     def test_the_shadows_budget_is_its_own_and_its_backlog_drops_the_oldest(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, self.SHADOW_ENV, clear=True):
             j, to_jev, to_haiku, log = self.judge(d)
             j.shadow_usd = J.JEV_BUDGET
             got, pics = [], jpegs()
@@ -346,8 +392,8 @@ class PictureTests(Base):
                 j._shadow(("picture", pics, "x"), None, 0.5, 1.0)
             self.assertEqual((len(j.shadow_jobs), j.shadow_dropped, j.shadow_usd), (J.JEV_BACKLOG, 3, 0.0))
 
-    def test_the_shadow_off_by_the_environment_and_jev_still_reads(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ADMUTE_JEV_SHADOW": "0"}, clear=True):
+    def test_the_shadow_off_by_default_and_jev_still_reads(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ADMUTE_PICTURE_CASCADE": "0"}, clear=True):
             j, to_jev, to_haiku, log = self.judge(d)
             got = []
             j.submit_picture(got.append, jpegs(), "x")
@@ -359,7 +405,7 @@ class PictureTests(Base):
             self.assertEqual((len(to_jev), len(to_haiku), self.lines(log)[0]["kind"]), (1, 1, "text"))
 
     def test_without_jevs_key_there_is_no_shadow(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, self.SHADOW_ENV, clear=True):
             j, to_jev, to_haiku, log = self.judge(d, key=False)
             got = []
             j.submit_picture(got.append, jpegs(), "x")

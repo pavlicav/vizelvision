@@ -237,3 +237,41 @@ class WithQualityTests(unittest.TestCase):
                 name, query = uri.decode().split("?", 1)
                 preview.read(name, query)   # no ConfigError
 
+    def test_keepalive_pool_follows_mediamtx_302_redirect(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen = []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a):
+                pass
+            def do_GET(self):
+                seen.append(self.path)
+                if "cookieCheck=1" not in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", self.path + "?cookieCheck=1")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = INDEX
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        preview = MasterPreview(MasterConfig(enabled=True, hls_url=f"http://127.0.0.1:{srv.server_address[1]}/master/"))
+        try:
+            raw, mime = preview.read("index.m3u8")
+            self.assertEqual(mime, "application/vnd.apple.mpegurl")
+            self.assertTrue(raw.startswith(b"#EXTM3U"))
+            self.assertEqual(seen, ["/master/index.m3u8", "/master/index.m3u8?cookieCheck=1"])
+        finally:
+            preview.close()
+            srv.shutdown()
+            srv.server_close()
+

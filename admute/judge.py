@@ -68,6 +68,7 @@ from __future__ import annotations
 import base64
 import collections
 import datetime as dt
+import http.client
 import json
 import logging
 import math
@@ -76,6 +77,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -121,6 +123,9 @@ JEV_KEY = "TYPESAFE_API_KEY"
 JEV_PRICE = 0.042           # $ per million input tokens (output is free), TypeSafe's list price
 JEV_TIMEOUT = 3.0           # reading: past this the piece goes to Haiku (Jev's slowest live answer: 0.44 s)
 JEV_SCALE = (1.36, 0.92)    # Jev's logit on Haiku's scale: 1.36 x + 0.92 (the module's notes)
+JEV_PIC_SCALE = (1.10, -0.09)   # Jev picture logit on Haiku's scale (33,460 live pairs, corr 0.868)
+JEV_PIC_BAND = (0.10, 0.90)     # Jev picture answers outside this band decide; inside escalates to Haiku
+PICTURE_CASCADE = "ADMUTE_PICTURE_CASCADE"  # "0": Haiku-only pictures (legacy)
 JEV_REST = (3, 300.0)       # this many failed reads in a row: Haiku reads for this many seconds
 READER = "ADMUTE_READER"    # in the environment, "haiku": Haiku reads, as before 2026-11-16
 JEV_SHADOW_TIMEOUT = 6.0    # the shadow on pictures:
@@ -229,6 +234,64 @@ def on_haikus_scale(p: float) -> float:
     return 1 / (1 + math.exp(-(JEV_SCALE[0] * logit(p) + JEV_SCALE[1])))
 
 
+def pic_on_haikus_scale(p: float) -> float:
+    """Jev's picture P(ad) calibrated onto Haiku's picture logit scale (JEV_PIC_SCALE)."""
+    return 1 / (1 + math.exp(-(JEV_PIC_SCALE[0] * logit(p) + JEV_PIC_SCALE[1])))
+
+
+class _HttpsPool:
+    """Thread-local persistent HTTPS keep-alive connections (avoids TLS handshake per call)."""
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def post_json(self, url: str, data: bytes, headers: dict, timeout: float) -> dict:
+        parsed = urllib.parse.urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        key = (parsed.scheme, host, port)
+        conns = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = self._local.conns = {}
+        hdrs = {"Connection": "keep-alive", **headers}
+        for attempt in range(2):
+            conn = conns.get(key)
+            reused = conn is not None
+            if conn is None:
+                cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+                conn = cls(host, port, timeout=timeout)
+                conns[key] = conn
+            else:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+            try:
+                conn.request("POST", path, body=data, headers=hdrs)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    if resp.will_close:
+                        conn.close()
+                        conns.pop(key, None)
+                    raise RuntimeError(f"HTTP {resp.status}: {raw[:200]!r}")
+                if resp.will_close:
+                    conn.close()
+                    conns.pop(key, None)
+                return json.loads(raw)
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(key, None)
+                if not reused or attempt == 1:
+                    raise
+        raise RuntimeError("unreachable")
+
+
+_POOL = _HttpsPool()
+
+
 def read_key(keys_file=None, name: str = "ANTHROPIC_API_KEY") -> str | None:
     key = os.environ.get(name)
     if not key and keys_file:
@@ -250,8 +313,8 @@ class Judge:
     def __init__(self, keys_file=None, ledger=None, opener=urllib.request.urlopen,
                  shadow_opener=urllib.request.urlopen):
         self.keys_file, self.ledger, self.opener = keys_file, Path(ledger) if ledger else None, opener
-        # Jev the reader: today's calls and spend (also in the totals), and its health
-        self.jev_calls, self.jev_usd = 0, 0.0
+        # Jev the reader (and stage-1 picture cascade): today's calls and spend, and its health
+        self.jev_calls, self.jev_pic_calls, self.jev_usd = 0, 0, 0.0
         self.jev_failed = self.jev_streak = 0
         self.jev_until = 0.0                 # Haiku reads until this (time.monotonic), after a run of failures
         self.jev_error = None
@@ -283,6 +346,7 @@ class Judge:
                     self.pictures = int(d.get("pictures", 0))
                     self.skipped = int(d.get("skipped", 0))
                     self.jev_calls, self.jev_usd = int(d.get("jev_calls", 0)), float(d.get("jev_usd", 0.0))
+                    self.jev_pic_calls = int(d.get("jev_pic_calls", 0))
             except (OSError, ValueError):
                 pass
 
@@ -293,7 +357,7 @@ class Judge:
     def _roll(self):
         if self._today() != self.day:
             self.day, self.usd, self.calls, self.pictures, self.skipped = self._today(), 0.0, 0, 0, 0
-            self.jev_calls, self.jev_usd = 0, 0.0
+            self.jev_calls, self.jev_pic_calls, self.jev_usd = 0, 0, 0.0
 
     def _keep(self):
         """The day's spend to the ledger (it survives a restart)."""
@@ -301,7 +365,8 @@ class Judge:
             return
         with self.cond:
             d = {"day": self.day, "usd": round(self.usd, 6), "calls": self.calls, "pictures": self.pictures,
-                 "skipped": self.skipped, "jev_calls": self.jev_calls, "jev_usd": round(self.jev_usd, 6)}
+                 "skipped": self.skipped, "jev_calls": self.jev_calls, "jev_pic_calls": self.jev_pic_calls,
+                 "jev_usd": round(self.jev_usd, 6)}
         try:
             tmp = self.ledger.with_name("." + self.ledger.name + ".tmp")
             tmp.write_text(json.dumps(d))
@@ -344,6 +409,12 @@ class Judge:
     def reader(self) -> str:
         """Who reads now, for the badge."""
         return "Haiku" if self.reader_why() else "Jev"
+
+    def picture_cascade_why(self) -> str | None:
+        """Why pictures go straight to Haiku without trying Jev first (None: Jev->Haiku cascade)."""
+        if os.environ.get(PICTURE_CASCADE, "").strip().lower() in ("0", "false", "off", "haiku"):
+            return f"{PICTURE_CASCADE}=0 in the detector's environment"
+        return self.reader_why()
 
     def submit(self, done, chunks: list, i: int, what: str):
         """Judge chunk i of ``chunks`` (a copy); ``done(p)`` gets P(ad), or NaN on failure.
@@ -398,7 +469,9 @@ class Judge:
                     began = time.monotonic()
                     if kind == "text" and self.reader_why() is None:
                         p, row = self._read(asked, meta)
-                    if math.isnan(p):                 # a picture, or Jev cannot read (this piece, or for now)
+                    elif kind == "picture" and self.picture_cascade_why() is None:
+                        p, row = self._look_jev(asked, meta)
+                    if math.isnan(p):                 # uncertain picture cascade, or Jev cannot answer
                         haiku = True
                         p = self.ask(content, system, effort)
                     took = time.monotonic() - began
@@ -409,12 +482,12 @@ class Judge:
                 log.warning("judge call failed: %s", self.error)
             finally:
                 done(p)
-            # after the answer has gone: the log, and Jev's go at the picture
+            # after the answer has gone: the log, and (if explicitly enabled) shadow on pictures
             if row is not None:
                 if haiku and not math.isnan(p):
-                    row.update(haiku=round(p, 4), haiku_ms=round(1000 * took))    # Haiku read it instead
+                    row.update(haiku=round(p, 4), haiku_ms=round(1000 * took))
                 self._shadow_write(row)
-            if haiku and kind == "picture" and not math.isnan(p):
+            if haiku and kind == "picture" and row is None and not math.isnan(p):
                 self._shadow(asked, meta, p, took)
 
     # Jev the reader -----------------------------------------------------------------
@@ -453,12 +526,52 @@ class Judge:
         row.update(jev=round(raw, 4), jev_ms=round(1000 * took), tokens=tokens)
         return on_haikus_scale(raw), row
 
+    def _look_jev(self, asked, meta) -> tuple:
+        """Stage 1 of the picture cascade: ask Jev first (~180 ms). Accept calibrated P(ad)
+        outside JEV_PIC_BAND (54% of calls, 98.4% agreement with Haiku); return NaN inside
+        the band or on failure so the caller escalates to Haiku. Never raises."""
+        _, jpegs, what = asked
+        row = {"at": round(time.time(), 1), "kind": "picture", **(meta or {}), "what": what,
+               "n": len(jpegs), "cascade": True}
+        try:
+            raw, tokens, took = self.ask_jev(jev_pictures(jpegs, what), images=True, timeout=JEV_TIMEOUT)
+            if not 0.0 <= raw <= 1.0:
+                raise ValueError(f"not a probability: {raw!r}")
+        except Exception as exc:
+            row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            with self.cond:
+                self.jev_failed += 1
+                self.jev_streak += 1
+                self.jev_error = row["error"]
+                rest = self.jev_streak >= JEV_REST[0]
+                if rest:
+                    self.jev_until, self.jev_streak = time.monotonic() + JEV_REST[1], 0
+            log.warning("Jev could not look at a picture (Haiku looks%s): %s",
+                        f", and the next {JEV_REST[1]:.0f} s" if rest else "", row["error"])
+            return math.nan, row
+        usd = tokens * JEV_PRICE / 1e6
+        decided = raw <= JEV_PIC_BAND[0] or raw >= JEV_PIC_BAND[1]
+        with self.cond:
+            self._roll()
+            self.usd += usd
+            self.jev_usd += usd
+            self.jev_streak, self.jev_error = 0, None
+            if decided:
+                self.calls += 1
+                self.pictures += 1
+                self.jev_pic_calls += 1
+                self.took_look.append(took)
+        self._keep()
+        row.update(jev=round(raw, 4), jev_ms=round(1000 * took), tokens=tokens, decides=decided)
+        return (pic_on_haikus_scale(raw) if decided else math.nan), row
+
     # Jev in shadow on the pictures -----------------------------------------------------
     def _shadow(self, job, meta, haiku: float, took: float):
-        """Queue for Jev a picture question Haiku has just answered. Nothing here may cost the
+        """Queue for Jev a picture question Haiku has just answered (opt-in via
+        ADMUTE_JEV_SHADOW=1 when the cascade is disabled). Nothing here may cost the
         judges anything: it never raises, never waits, and Jev's answer is only written down."""
         try:
-            if self.shadow_log is None or os.environ.get("ADMUTE_JEV_SHADOW") == "0" \
+            if self.shadow_log is None or os.environ.get("ADMUTE_JEV_SHADOW") != "1" \
                     or read_key(self.keys_file, JEV_KEY) is None:
                 return
             with self.shadow_cond:
@@ -523,17 +636,23 @@ class Judge:
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
         if images:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
-        req = urllib.request.Request(JEV_URL, json.dumps(body).encode(), headers)
+        data = json.dumps(body).encode()
         began = time.monotonic()
-        try:
-            with self.shadow_opener(req, timeout=timeout) as r:
-                out = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"HTTP {e.code}: {e.read()[:200]!r}") from None
+        if self.shadow_opener is urllib.request.urlopen:
+            out = _POOL.post_json(JEV_URL, data, headers, timeout)
+        else:
+            req = urllib.request.Request(JEV_URL, data, headers)
+            try:
+                with self.shadow_opener(req, timeout=timeout) as r:
+                    out = json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(f"HTTP {e.code}: {e.read()[:200]!r}") from None
         took = time.monotonic() - began
         return float(out["answers"]["ad"]["noul"]), int((out.get("usage") or {}).get("input_tokens", 0)), took
 
     def _shadow_write(self, row: dict):
+        if self.shadow_log is None:
+            return
         try:
             with self.shadow_file:
                 if self.shadow_log.exists() and self.shadow_log.stat().st_size > JEV_LOG_BYTES:
@@ -550,15 +669,18 @@ class Judge:
         body = {"model": MODEL, "max_tokens": MAX_TOKENS, "system": system,
                 "messages": [{"role": "user", "content": user}],
                 "thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
-        req = urllib.request.Request(URL, json.dumps(body).encode(),
-                                     {"Content-Type": "application/json", "x-api-key": key,
-                                      "anthropic-version": "2023-06-01"})
+        headers = {"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"}
+        data = json.dumps(body).encode()
         began = time.monotonic()
-        try:
-            with self.opener(req, timeout=TIMEOUT) as r:
-                out = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"HTTP {e.code}: {e.read()[:200]!r}") from None
+        if self.opener is urllib.request.urlopen:
+            out = _POOL.post_json(URL, data, headers, TIMEOUT)
+        else:
+            req = urllib.request.Request(URL, data, headers)
+            try:
+                with self.opener(req, timeout=TIMEOUT) as r:
+                    out = json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(f"HTTP {e.code}: {e.read()[:200]!r}") from None
         took = time.monotonic() - began
         u = out.get("usage") or {}
         usd = (u.get("input_tokens", 0) * PRICE[0] + u.get("output_tokens", 0) * PRICE[1]) / 1e6
@@ -589,7 +711,9 @@ class Judge:
                    "reads": {"calls_today": self.calls - self.pictures, "jev_calls_today": self.jev_calls,
                              "jev_usd_today": round(self.jev_usd, 6), "ms_p50": ms(read, 0.5), "ms_p95": ms(read, 0.95),
                              "jev_failed": self.jev_failed, "jev_error": self.jev_error},
-                   "looks": {"by": "haiku", "model": MODEL, "effort": PICTURE_EFFORT, "calls_today": self.pictures,
+                   "looks": {"by": "haiku" if self.picture_cascade_why() else "jev+haiku", "model": MODEL,
+                             "effort": PICTURE_EFFORT, "calls_today": self.pictures,
+                             "jev_calls_today": self.jev_pic_calls,
                              "ms_p50": ms(look, 0.5), "ms_p95": ms(look, 0.95)}}
         why = self.reader_why()
         out["reads"].update(by="haiku" if why else "jev", model=MODEL if why else JEV, why_haiku=why)

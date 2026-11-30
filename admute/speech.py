@@ -36,9 +36,12 @@ import time
 import numpy as np
 
 RATE = 16000
-WINDOW = 8.0           # seconds Whisper hears at once ...
+WINDOW = 8.0           # seconds Whisper hears at once (offline w8 cache) ...
 STEP = 4.0             # ... every STEP seconds: each word is heard twice
 GUARD = 1.0            # a word this close to a window's end waits for the next window, which has it whole
+LIVE_WINDOW = 6.0      # live sidecar: shorter overlapping windows cut word lag from ~7.6 s to ~3.3 s
+LIVE_STEP = 2.0        # ... every 2 s (each word heard by 3 windows, affordable on multi-thread Xeon)
+LIVE_GUARD = 0.75      # ... still > JITTER (0.5 s) so boundary words commit cleanly without duplicates
 JITTER = 0.5           # the same word, timed by two windows, lands this close
 GAP = 0.1              # audio this far from where the stream had got to starts a new run
 LATENCY = 1.5          # replay: seconds from a window's end until its words are known
@@ -125,7 +128,10 @@ class Windower:
     are shorter: all the audio there is). A gap ends the run, and its last window
     gives everything up to the gap (flush)."""
 
-    def __init__(self):
+    def __init__(self, window: float = WINDOW, step: float = STEP, guard: float = GUARD):
+        self.window = float(window)
+        self.step = float(step)
+        self.guard = float(guard)
         self.start = None       # time of the run's first sample
         self.buf = np.zeros(0, np.float32)
         self.pos = 0            # run sample index of buf[0]
@@ -141,12 +147,12 @@ class Windower:
         jobs = []
         if self.start is not None and abs(t - self.end) > GAP:
             jobs += self.flush()
+        win, step, guard = int(round(self.window * RATE)), int(round(self.step * RATE)), int(round(self.guard * RATE))
         if self.start is None:
             self.start, self.buf, self.pos, self.n = t, np.zeros(0, np.float32), 0, 0
-            self.next, self.given = int(STEP * RATE), 0
+            self.next, self.given = step, 0
         self.buf = np.concatenate([self.buf, np.asarray(samples, np.float32)])
         self.n += len(samples)
-        win, step, guard = int(WINDOW * RATE), int(STEP * RATE), int(GUARD * RATE)
         while self.n >= self.next:
             jobs.append(self._job(max(self.pos, self.next - win), self.next, self.next - guard))
             self.next += step
@@ -161,8 +167,9 @@ class Windower:
     def flush(self) -> list:
         """The run ends: a last window gives what the windows so far held back."""
         jobs = []
+        win = int(round(self.window * RATE))
         if self.start is not None and self.n - self.given > int(0.2 * RATE):
-            jobs.append(self._job(max(self.pos, self.n - int(WINDOW * RATE)), self.n, self.n))
+            jobs.append(self._job(max(self.pos, self.n - win), self.n, self.n))
         self.start = None
         return jobs
 

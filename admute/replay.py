@@ -19,6 +19,8 @@ import os
 import sys
 import time
 
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 
 from . import features, tap

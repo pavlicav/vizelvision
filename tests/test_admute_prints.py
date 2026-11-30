@@ -99,6 +99,10 @@ class PrintDBTests(unittest.TestCase):
         db.MAX_CLIPS = {"ad": 2, "show": 2}
         ids = [db.add_clip("ad", *fake_landmarks(0, 10, seed)) for seed in (1, 2, 3)]
         self.assertEqual(sorted(db.clips), ids[1:])
+        self.assertTrue((db.h[:-1] <= db.h[1:]).all(), "searchsorted insert keeps hashes sorted")
+        cat = {c["id"]: c["hashes"] for c in db.catalogue()}
+        for cid in ids[1:]:
+            self.assertEqual(cat[cid], int((db.clip == cid).sum()))
 
 
 class EvidenceTests(unittest.TestCase):

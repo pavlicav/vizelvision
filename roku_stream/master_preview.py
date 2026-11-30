@@ -1,11 +1,13 @@
 """Bounded same-origin access to the configured MediaMTX HLS path."""
 from __future__ import annotations
 
+import http.client
 import ipaddress
+import queue
 import re
 import threading
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 from urllib.request import urlopen
 
 from .errors import ConfigError
@@ -120,6 +122,26 @@ class MasterPreview:
     def __init__(self, config, *, opener=urlopen):
         self.config, self.opener = config, opener
         self.readers = threading.BoundedSemaphore(6)
+        self._pools: dict[tuple, queue.LifoQueue] = {}
+        self._pool_lock = threading.Lock()
+
+    def _pool_for(self, key):
+        with self._pool_lock:
+            pool = self._pools.get(key)
+            if pool is None:
+                pool = self._pools[key] = queue.LifoQueue(maxsize=8)
+            return pool
+
+    def close(self):
+        with self._pool_lock:
+            pools = list(self._pools.values())
+            self._pools.clear()
+        for pool in pools:
+            while True:
+                try:
+                    pool.get_nowait().close()
+                except queue.Empty:
+                    break
 
     def read(self, name, query="", client=None):
         """``(body, content type)`` of one master media file. ``client``: the asker's address;
@@ -190,8 +212,74 @@ class MasterPreview:
             self.readers.release()
 
     def _fetch(self, url):
-        with self.opener(url, timeout=5) as response:
-            raw = response.read(self.MAX_BYTES + 1)
-        if len(raw) > self.MAX_BYTES:
-            raise MasterStreamError("Master media exceeded the response limit")
-        return raw
+        if self.opener is not urlopen:
+            with self.opener(url, timeout=5) as response:
+                raw = response.read(self.MAX_BYTES + 1)
+            if len(raw) > self.MAX_BYTES:
+                raise MasterStreamError("Master media exceeded the response limit")
+            return raw
+        current = url
+        for _ in range(5):
+            parsed = urlsplit(current)
+            key = (parsed.scheme, parsed.hostname, parsed.port)
+            path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            pool = self._pool_for(key)
+            redirect = None
+            for attempt in range(2):
+                try:
+                    conn = pool.get_nowait()
+                    reused = True
+                except queue.Empty:
+                    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+                    conn = cls(parsed.hostname, parsed.port, timeout=5)
+                    reused = False
+                try:
+                    conn.request("GET", path, headers={"Connection": "keep-alive"})
+                    resp = conn.getresponse()
+                    status = resp.status
+                    if status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+                        loc = urljoin(current, resp.getheader("Location"))
+                        resp.read()
+                        if resp.will_close:
+                            conn.close()
+                        else:
+                            try:
+                                pool.put_nowait(conn)
+                            except queue.Full:
+                                conn.close()
+                        redirect = loc
+                        break
+                    if status >= 400:
+                        resp.read()
+                        hdrs = resp.headers
+                        if resp.will_close:
+                            conn.close()
+                        else:
+                            try:
+                                pool.put_nowait(conn)
+                            except queue.Full:
+                                conn.close()
+                        raise HTTPError(current, status, resp.reason, hdrs, None)
+                    raw = resp.read(self.MAX_BYTES + 1)
+                    if len(raw) > self.MAX_BYTES:
+                        conn.close()
+                        raise MasterStreamError("Master media exceeded the response limit")
+                    if resp.will_close:
+                        conn.close()
+                    else:
+                        try:
+                            pool.put_nowait(conn)
+                        except queue.Full:
+                            conn.close()
+                    return raw
+                except (http.client.HTTPException, OSError):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if not reused or attempt == 1:
+                        raise
+            if redirect is None:
+                break
+            current = redirect
+        raise MasterStreamError("Master media is unavailable")

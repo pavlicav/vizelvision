@@ -92,14 +92,17 @@ class Signals:
     # ------------------------------------------------------------------ input
     def push_gray(self, times, frames):
         """frames: uint8 [k, 180, 320], times: their input times (s)."""
+        k = len(frames)
+        if not k:
+            return
+        thumbs = frames.reshape(k, 18, 10, 32, 10).sum((2, 4), dtype=np.uint32).reshape(k, -1) * np.float32(0.01)
         if self.lut is not None:
-            frames = self.lut[frames]
-        thumbs = frames.reshape(len(frames), 18, 10, 32, 10).mean((2, 4)).reshape(len(frames), -1)
-        top = np.sort(thumbs, 1)
+            thumbs = np.clip((thumbs - np.float32(16.0)) * np.float32(255.0 / 219.0), np.float32(0.0), np.float32(255.0))
+        top3 = np.partition(thumbs, -3, axis=1)[:, -3]
         new_cut, new_edges = [], []
         for t, f in zip(times, frames):
             while self._next_step / STEP_HZ <= t + 1e-6:
-                g = f.astype(np.int16)
+                g = (self.lut[f] if self.lut is not None else f).astype(np.int16)
                 new_cut.append(0.0 if self._prev is None else float(np.abs(g - self._prev).mean()))
                 if self._next_step % EDGE_EVERY == 0:
                     new_edges.append(np.packbits(edges(g)))
@@ -108,7 +111,7 @@ class Signals:
         with self.lock:
             self.frame_t.extend(float(t) for t in times)
             self.frame_mean.extend(thumbs.mean(1).tolist())
-            self.frame_max.extend(top[:, -3].tolist())
+            self.frame_max.extend(top3.tolist())
             self.cut.extend(new_cut)
             self.edge_maps.extend(new_edges)
 
