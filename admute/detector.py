@@ -290,11 +290,15 @@ class Detector:
         self.n_prints = 0
         self.fp_done = 0                        # ... and their final fingerprint evidence
         self.cutc: list[int] = []
-        emb_dim = 512 if self.m.get("recurrence_mode") == "clip_top5" else 1000
+        emb_dim = 512 if str(self.m.get("recurrence_mode") or "").startswith("clip_top5") else 1000
         self.emb_raw = Grow(emb_dim)
         self.cen = Grow(emb_dim)                # centred, unit-length embeddings
         self.hist = Grow(64)
         self._emb_offset = 0                    # absolute second index of row 0 in emb_raw/cen/hist
+        self._raw_rec: list[float] = []         # causal raw clip_top5 per second aligned with _emb_offset
+        self._clip_p50: float | None = None     # per-programme causal median of clip_top5 on settled show
+        self._clip_std: float = 0.10
+        self._clip_cal_at: int = -999
         self._ad_raw = Grow(emb_dim)            # compact ring of settled ad embeddings (up to AD_MEMORY)
         self._ad_cen = Grow(emb_dim)
         self._ad_sec: list[int] = []
@@ -444,6 +448,42 @@ class Detector:
                 self._ad_cen.trim_prefix(drop)
                 del self._ad_sec[:drop]
 
+    def _clip_cal(self, s: int, lo: int, off: int, show: np.ndarray) -> tuple[float | None, float]:
+        """Causal per-programme (median, scale) of clip_top5 on settled show frames.
+        Sports arenas repeat (~0.89) while news/variety field stories sit around ~0.47;
+        self-calibrating removes the genre offset while preserving within-show separation."""
+        if self._clip_p50 is not None and s - self._clip_cal_at < 30:
+            return self._clip_p50, self._clip_std
+        floor = float(self.m.get("recurrence_std_floor", 0.10))
+        settled_end = min(s, self.settled)
+        if settled_end > lo and self._raw_rec:
+            end_k = min(settled_end, off + len(self._raw_rec))
+            got = [self._raw_rec[k - off] for k in range(lo, end_k)
+                   if self.label[k] == 0 and not math.isnan(self._raw_rec[k - off])]
+            if len(got) >= 60:
+                arr = np.asarray(got, np.float32)
+                med = float(np.median(arr))
+                mad = float(1.4826 * np.median(np.abs(arr - med)))
+                self._clip_p50, self._clip_std, self._clip_cal_at = med, max(mad, floor), s
+                return self._clip_p50, self._clip_std
+        show_rel = np.flatnonzero(show)
+        if len(show_rel) >= MIN_MEMORY:
+            step = max(1, len(show_rel) // 160)
+            sub_rel = show_rel[::step]
+            sub_t = lo + sub_rel
+            sub_E = self.cen.a[lo - off + sub_rel]
+            S = sub_E @ sub_E.T
+            dt = sub_t[:, None] - sub_t[None, :]
+            S[dt < FAR] = -2.0
+            valid = (dt >= FAR).sum(1) >= 20
+            if int(valid.sum()) >= 15:
+                t5 = np.partition(S[valid], -5, axis=1)[:, -5:].mean(1)
+                med = float(np.median(t5))
+                mad = float(1.4826 * np.median(np.abs(t5 - med)))
+                self._clip_p50, self._clip_std, self._clip_cal_at = med, max(mad, floor), s
+                return self._clip_p50, self._clip_std
+        return self._clip_p50, self._clip_std
+
     def _second_features(self, s: int):
         self._revise_overlays(s - 1)
         bug = self.bug_scores[2 * s:2 * s + 2]
@@ -459,7 +499,9 @@ class Detector:
         off = self._emb_offset
         idx = s - off
         e = self.emb_raw.a[idx]
-        clip_mode = self.m.get("recurrence_mode") == "clip_top5"
+        rec_mode = str(self.m.get("recurrence_mode") or "")
+        clip_mode = rec_mode.startswith("clip_top5")
+        clip_rel = rec_mode == "clip_top5_rel"
         if clip_mode:
             x = e / (np.linalg.norm(e) + 1e-9)
             mu = np.zeros_like(x)
@@ -478,7 +520,7 @@ class Detector:
                     self._ad_cen.buf[: len(self._ad_raw)] = ac / (np.linalg.norm(ac, axis=1, keepdims=True) + 1e-9)
         cen, hist_all = self.cen.a, self.hist.a
         lo, hi = max(off, int(s - MEMORY)), max(off, int(s - FAR))
-        rec = col = am = math.nan
+        rec = raw_rec = col = am = math.nan
         if hi > lo:
             show = np.array(self.label[lo:hi], np.int8) == 0
             n = int(show.sum())
@@ -486,10 +528,17 @@ class Detector:
                 if clip_mode:
                     sims = cen[lo - off:hi - off][show] @ x
                     k = min(5, len(sims))
-                    rec = float(np.partition(sims, -k)[-k:].mean())
+                    raw_rec = float(np.partition(sims, -k)[-k:].mean())
+                    if clip_rel:
+                        p50, std = self._clip_cal(s, lo, off, show)
+                        if p50 is not None:
+                            rec = float(max(-3.0, min(1.5, (raw_rec - p50) / std)))
+                    else:
+                        rec = raw_rec
                 else:
                     rec = math.log(float(((cen[lo - off:hi - off] @ x > 0.6) & show).sum()) / n + 0.002)
                 col = math.log(float(((hist_all[lo - off:hi - off] @ hist_all[idx] > 0.8) & show).sum()) / n + 0.002)
+        self._raw_rec.append(raw_rec)
         h = max(0, s - 60)
         if h:
             self._sync_ad_ring(mu, h, int(s - AD_MEMORY))
@@ -860,6 +909,7 @@ class Detector:
             self.emb_raw.trim_prefix(drop)
             self.cen.trim_prefix(drop)
             self.hist.trim_prefix(drop)
+            del self._raw_rec[:drop]
             self._emb_offset += drop
         # Trim frozen Viterbi prefix well behind settled and frozen_to.
         cut_keep = min(before - 180.0, self.frozen_to - 120.0, float(self.settled) - 30.0)

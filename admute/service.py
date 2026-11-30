@@ -218,7 +218,8 @@ class Session:
         self.last = {}
         self.engine = self.service.engine        # which detector: classic or new
         model = self.service.models[self.engine]
-        use_clip_emb = (self.engine == "new" and model.get("recurrence_mode") == "clip_top5"
+        use_clip_emb = (self.engine == "new"
+                        and str(model.get("recurrence_mode") or "").startswith("clip_top5")
                         and getattr(self.service, "scorer", None) is not None
                         and hasattr(self.service, "score_and_embed"))
         self.sig = features.Signals(

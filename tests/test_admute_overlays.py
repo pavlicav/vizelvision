@@ -1012,6 +1012,39 @@ class DetectorTests(unittest.TestCase):
         self.assertGreater(det.feats["ad_match"][492], 0.09, "exact rerun clears 0.90 hinge")
         self.assertEqual(det.feats["ad_match"][496], 0.0, "show frame stays gated at 0.0 below 0.90 hinge")
 
+    def test_clip_top5_rel_self_calibrates_low_similarity_news_show(self):
+        rng = np.random.default_rng(7)
+        # Simulate a news show whose frames share a common theme + large per-story variance (top5 ~0.50)
+        base_show = rng.normal(size=512).astype(np.float32)
+        base_show /= np.linalg.norm(base_show)
+        ad_vec = rng.normal(size=512).astype(np.float32)
+        ad_vec /= np.linalg.norm(ad_vec)
+        n = 500
+        emb = np.zeros((n, 512), np.float32)
+        for s in range(n):
+            noise = rng.normal(size=512).astype(np.float32)
+            noise /= np.linalg.norm(noise)
+            if 400 <= s < 440:
+                v = 0.90 * ad_vec + 0.44 * noise
+            else:
+                v = 0.70 * base_show + 0.71 * noise
+            emb[s] = v / (np.linalg.norm(v) + 1e-9)
+        raw = self.sig(seconds=n, bug_until=0)
+        raw["emb"] = emb
+        m = {**self.model(), "recurrence_mode": "clip_top5_rel", "recurrence_std_floor": 0.10}
+        det = D.Detector(m, overlays=OV.Library(catalogue=None))
+        src = D.ArraySource(raw)
+        for edge in range(1, n):
+            det.update(src, float(edge))
+            det.label[edge - 1] = 1 if 400 <= edge - 1 < 440 else 0
+            det.settled = edge
+        # Show frames center near 0.0 despite raw top5 ~0.50; ads drop well below -1.5
+        show_rel = [det.feats["recurrence"][s] for s in range(340, 395) if not math.isnan(det.feats["recurrence"][s])]
+        ad_rel = [det.feats["recurrence"][s] for s in range(405, 435) if not math.isnan(det.feats["recurrence"][s])]
+        self.assertTrue(show_rel and ad_rel)
+        self.assertGreater(float(np.median(show_rel)), -0.5, "news show frames must not look like ads")
+        self.assertLess(float(np.median(ad_rel)), -1.5, "ad frames drop sharply below show baseline")
+
 
 class CatalogueTests(unittest.TestCase):
     def test_the_shipped_catalogue(self):
