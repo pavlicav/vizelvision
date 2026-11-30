@@ -290,12 +290,13 @@ class Detector:
         self.n_prints = 0
         self.fp_done = 0                        # ... and their final fingerprint evidence
         self.cutc: list[int] = []
-        self.emb_raw = Grow(1000)
-        self.cen = Grow(1000)                   # centred, unit-length embeddings
+        emb_dim = 512 if self.m.get("recurrence_mode") == "clip_top5" else 1000
+        self.emb_raw = Grow(emb_dim)
+        self.cen = Grow(emb_dim)                # centred, unit-length embeddings
         self.hist = Grow(64)
         self._emb_offset = 0                    # absolute second index of row 0 in emb_raw/cen/hist
-        self._ad_raw = Grow(1000)               # compact ring of settled ad embeddings (up to AD_MEMORY)
-        self._ad_cen = Grow(1000)
+        self._ad_raw = Grow(emb_dim)            # compact ring of settled ad embeddings (up to AD_MEMORY)
+        self._ad_cen = Grow(emb_dim)
         self._ad_sec: list[int] = []
         self._ad_synced = 0
         self.emb_sum = None

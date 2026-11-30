@@ -170,8 +170,14 @@ class Source:
         s = self.sig
         with s.lock:
             i, j = max(0, a - s.seconds_since), max(0, b - s.seconds_since)
-            return (np.array(s.emb[i:j], np.float32).reshape(-1, 1000) if j > i else np.zeros((0, 1000), np.float32),
-                    np.array(s.hist[i:j], np.float32).reshape(-1, 64) if j > i else np.zeros((0, 64), np.float32))
+            rows = s.emb[i:j] if j > i else []
+            if rows:
+                emb = np.array(rows, np.float32).reshape(len(rows), -1)
+                hist = np.array(s.hist[i:i + len(rows)], np.float32).reshape(len(rows), 64)
+            else:
+                emb = np.zeros((0, 0), np.float32)
+                hist = np.zeros((0, 64), np.float32)
+            return emb, hist
 
     def pics(self, a, b):
         s = self.sig

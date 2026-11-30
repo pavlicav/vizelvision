@@ -982,6 +982,15 @@ class DetectorTests(unittest.TestCase):
         sig.push_rgb(np.array([0.0]), rgb)
         self.assertEqual(sig.emb[0].shape, (512,))
         self.assertAlmostEqual(sig.img["img_zeroshot3"][0], -0.1)
+        # admute.service.Source.seconds() must preserve 512-d shape (and handle empty slices)
+        from admute.service import Source
+        lsrc = Source(sig, [])
+        emb_live, hist_live = lsrc.seconds(0, 1)
+        self.assertEqual(emb_live.shape, (1, 512))
+        self.assertEqual(hist_live.shape, (1, 64))
+        emb_empty, hist_empty = lsrc.seconds(1, 5)
+        self.assertEqual(len(emb_empty), 0)
+        self.assertEqual(hist_empty.shape, (0, 64))
         # Detector in clip_top5 mode separates show (~1.0) from ad (~0.0) and flags exact reruns (>0.90)
         n = 500
         emb = np.tile(show_vec, (n, 1))
