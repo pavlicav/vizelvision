@@ -1042,6 +1042,7 @@ class DetectorTests(unittest.TestCase):
         show_rel = [det.feats["recurrence"][s] for s in range(340, 395) if not math.isnan(det.feats["recurrence"][s])]
         ad_rel = [det.feats["recurrence"][s] for s in range(405, 435) if not math.isnan(det.feats["recurrence"][s])]
         self.assertTrue(show_rel and ad_rel)
+        self.assertLessEqual(det.warm_from, D.FAR + D.MIN_MEMORY + 5, "seeds immediately at MIN_MEMORY")
         self.assertGreater(float(np.median(show_rel)), -0.5, "news show frames must not look like ads")
         self.assertLess(float(np.median(ad_rel)), -1.5, "ad frames drop sharply below show baseline")
 

@@ -474,9 +474,10 @@ class Detector:
             sub_E = self.cen.a[lo - off + sub_rel]
             S = sub_E @ sub_E.T
             dt = sub_t[:, None] - sub_t[None, :]
-            S[dt < FAR] = -2.0
-            valid = (dt >= FAR).sum(1) >= 20
-            if int(valid.sum()) >= 15:
+            seed_far = min(60.0, FAR)
+            S[dt < seed_far] = -2.0
+            valid = (dt >= seed_far).sum(1) >= 10
+            if int(valid.sum()) >= 10:
                 t5 = np.partition(S[valid], -5, axis=1)[:, -5:].mean(1)
                 med = float(np.median(t5))
                 mad = float(1.4826 * np.median(np.abs(t5 - med)))
