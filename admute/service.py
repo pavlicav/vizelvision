@@ -48,8 +48,13 @@ import time
 import urllib.request
 from pathlib import Path
 
-os.environ.setdefault("MKL_NUM_THREADS", "1")
+# numpy stays on one thread through OMP_NUM_THREADS, never MKL_NUM_THREADS: that one also
+# pins Whisper's encoder (CTranslate2 runs it on MKL) to a single thread while its other
+# SPEECH_THREADS - 1 spin, which on 11/30 made a window take 1.8 s instead of 0.7 s at
+# four times the CPU. Passive waiting keeps idle OpenMP threads off the unit's CPU quota.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,7 +83,9 @@ DRIFT = 0.001              # the wall-clock mapping may creep later by this much
 MARGIN = 1.0               # seconds between a decision and its audio leaving master's delay (admute_link.MARGIN)
 SPEECH_BACKLOG = 3         # windows waiting for Whisper per input; older ones are dropped (their seconds freeze soon)
 SPEECH_WORKERS = 2         # inputs transcribed at once (one model; bigger models: one at a time, for memory)
-SPEECH_THREADS = 4         # threads per transcription (Xeon 14c/28t: 3x faster Whisper, real-time small.en capable)
+SPEECH_THREADS = 4         # threads per transcription (Xeon 14c/28t). Measured 11/30 on base.en, a 6 s window:
+                           # 2.1 s at 1 thread, 1.1 s at 2, 0.74 s at 4, 0.61 s at 6. A window comes every
+                           # 2 s, so 4 leaves room for two inputs; it needs MKL_NUM_THREADS unset (see above)
 CLIP_THREADS = 4           # ONNX threads for CLIP ViT-B/32 INT8 (~44 ms vs 134 ms at 1 thread)
 EMBED_THREADS = 2          # ONNX threads for MobileNetV2 embeddings
 RGB_BACKLOG = 32           # pending 1 fps RGB frames off the socket read thread
@@ -204,8 +211,16 @@ class Session:
         self.base = None
         self.last = {}
         self.engine = self.service.engine        # which detector: classic or new
-        self.sig = features.Signals(embed=self.service.embed, limited_range=self.info.get("range") == "limited",
-                                    scorer=self.service.score if self.engine == "new" else None)
+        model = self.service.models[self.engine]
+        use_clip_emb = (self.engine == "new" and model.get("recurrence_mode") == "clip_top5"
+                        and getattr(self.service, "scorer", None) is not None
+                        and hasattr(self.service, "score_and_embed"))
+        self.sig = features.Signals(
+            embed=None if use_clip_emb else self.service.embed,
+            limited_range=self.info.get("range") == "limited",
+            scorer=(self.service.score_and_embed if use_clip_emb
+                    else self.service.score if self.engine == "new" else None),
+        )
         self.gen += 1                # Whisper results for an earlier timeline are dropped
         self.speech = []             # [(t0, t1, words)] transcribed, in order
         self.speech_since = 0        # absolute chunk index of self.speech[0]
@@ -601,7 +616,7 @@ class Session:
         from . import seed as SEED
         settings = self.service.settings
         gate = getattr(self.gate, "gate", None)
-        if gate is None or not settings.get("learn_games", True) or not settings.get("known_ads", True):
+        if gate is None or not hasattr(gate, "halves") or not settings.get("learn_games", True) or not settings.get("known_ads", True):
             return
         if not final and time.monotonic() < self.game_next:
             return
@@ -906,6 +921,25 @@ class Service:
         self.clip_took.append(time.perf_counter() - began)
         return out
 
+    def score_and_embed(self, rgb):
+        """Single CLIP ONNX pass returning (512-d L2-normalised embedding, prompt scores)."""
+        began = time.perf_counter()
+        try:
+            vec, out = self.scorer.embed_and_score(rgb)
+        except Exception as exc:
+            if not self.clip_failures:
+                log.warning("CLIP failed on a frame: %s", exc)
+            self.clip_failures += 1
+            return np.zeros(512, np.float32), {}
+        self.clip_took.append(time.perf_counter() - began)
+        return vec, out
+
+    def _ensure_embed(self):
+        """Load MobileNetV2 lazily (only needed when running the classic detector)."""
+        if self.embed is None:
+            from .embed import Embedder
+            self.embed = Embedder(threads=EMBED_THREADS)
+
     def choose_engine(self):
         """Run the detector the settings ask for, if it can run: the new one needs its model and
         CLIP's. If it can't, the classic one runs and the page says why. A change starts every
@@ -931,6 +965,8 @@ class Service:
             self.scorer_error = None          # asking for the new one again tries CLIP again
         running = want if error is None else "classic"
         self.engine_error = error
+        if running == "classic" and self.embed is None and getattr(self, "_rgb_started", False):
+            self._ensure_embed()
         if running == self.engine:
             return
         log.info("detector: %s (was %s); every input starts over", running, self.engine)
@@ -1169,9 +1205,9 @@ class Service:
                 log.exception("RGB frame processing failed for %s", key[:8])
 
     def serve(self):
-        from .embed import Embedder
-        self.embed = Embedder(threads=EMBED_THREADS)
         self.choose_engine()
+        if self.engine == "classic" or self.models.get("new", {}).get("recurrence_mode") != "clip_top5":
+            self._ensure_embed()
         try:
             self.path.unlink()
         except FileNotFoundError:
@@ -1360,14 +1396,23 @@ class Service:
             else:
                 game = None
             game = game or (hold.get("game") if hold and item else None)
-            if game and (game.get("league") in (None, "mlb")) and isinstance(game.get("game_pk"), int):
-                pk = game["game_pk"]
-                if pk not in self.gates:
-                    self.gates[pk] = sports.LiveGate(pk)
-                session.game, session.gate = game, self.gates[pk]
+            league = game.get("league") if game else None
+            pk = game.get("game_pk") if game else None
+            if game and league in (None, "mlb") and isinstance(pk, int):
+                gkey = ("mlb", pk)
+                if gkey not in self.gates:
+                    self.gates[gkey] = sports.LiveGate(pk)
+                session.game, session.gate = game, self.gates[gkey]
+            elif game and league in sports.ESPN_PATHS and isinstance(pk, (int, str)) and str(pk):
+                gkey = (league, str(pk))
+                if gkey not in self.gates:
+                    self.gates[gkey] = sports.EspnLiveGate(league, pk)
+                session.game, session.gate = game, self.gates[gkey]
             else:
                 session.game, session.gate = game, None
-        wanted = {s.game["game_pk"] for s in sessions if s.game and s.gate}
+        wanted = {((s.game.get("league") or "mlb"),
+                   s.game["game_pk"] if (s.game.get("league") in (None, "mlb")) else str(s.game["game_pk"]))
+                  for s in sessions if s.game and s.gate}
         for pk in [pk for pk in self.gates if pk not in wanted]:
             self.gates.pop(pk).stop()
 
@@ -1550,6 +1595,9 @@ class Speech:
                 self.model_name = name
                 self.error = None if name == want else f"Whisper {want} is unavailable; using {name}"
                 log.info("Whisper %s loaded (%d at once, %d threads each)", name, workers, SPEECH_THREADS)
+                if SPEECH_THREADS > 1 and os.environ.get("MKL_NUM_THREADS") == "1":
+                    log.warning("MKL_NUM_THREADS=1 is set: Whisper's encoder runs on one thread whatever "
+                                "SPEECH_THREADS says, and words will come late (unset it in the unit)")
                 return self.model
             log.warning("no Whisper model loads; detecting without words")
             self.model = self.model_name = None

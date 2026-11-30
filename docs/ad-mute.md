@@ -66,14 +66,33 @@ there). The two quick fixes are also on
 
 - **Words** (`admute/speech.py`, `admute/text.py`). The detector runs its own Whisper on
   each analysed source (since 10/4):
-  - **Windows:** 8 s of sound every 4 s, so each word is heard twice. A window gives
-    the words from where the one before stopped to 1 s before its own end; a word cut
-    off at an edge comes from the window that heard it whole. (Before: 4 s chunks with
-    no context, which chopped the words at their edges.)
-  - **A lane per source:** each source's windows wait in their own queue (at most 2;
+  - **Windows:** live, 6 s of sound every 2 s, so each word is heard three times
+    (recordings keep 8 s every 4 s, the `w8` cache). A window gives the words from where
+    the one before stopped to 0.75 s before its own end (1 s on recordings); a word cut
+    off at an edge comes from the window that heard it whole. (Until 11/30 live was 8 s
+    every 4 s too. Before 10/4: 4 s chunks with no context, which chopped the words at
+    their edges.)
+  - **A lane per source:** each source's windows wait in their own queue (at most 3;
     older ones are dropped and those seconds are judged without words). Two sources are
-    transcribed at once, one thread each, by one model. (Before: one thread for all,
-    with the oldest of 3 chunks dropped.)
+    transcribed at once, four threads each, by one model.
+  - **It has to keep up:** a window comes every 2 s, so Whisper must finish one in well
+    under 2 s or the queue fills and every word waits behind it. The page's **Whisper
+    load** (`speech.load` in `admute-state.json`: seconds of work per second of sound)
+    should sit near 0.4, with `speech.lag` a few seconds; a load near 1 with `dropped`
+    climbing means it is not keeping up. Measured 11/30 on base.en, per 6 s window: 2.1 s at one
+    thread, 1.1 s at two, 0.74 s at four (about 1.3 cores per source), 0.61 s at six.
+  - **Never set `MKL_NUM_THREADS` for the detector.** CTranslate2 runs Whisper's encoder
+    on MKL, so `MKL_NUM_THREADS=1` holds it to one thread whatever `SPEECH_THREADS` says,
+    and the other threads spin. That was live for half an hour on 11/30 (it came in with
+    the 6 s / 2 s windows and four threads): a window took 1.8 s instead of 0.7 s at four
+    times the CPU, the queue stayed full, 14% of windows were dropped, words reached the
+    judge 10.7 s after they were said (6.6 s before the change) and 16% arrived past the
+    12 s look-ahead, and the sidecar hit its 500% quota in a third of scheduler periods.
+    `OMP_NUM_THREADS=1` is what keeps numpy on one thread; it does not limit Whisper or
+    ONNX. `OMP_WAIT_POLICY=passive` stops idle OpenMP threads spinning against the quota
+    (2.4 s of CPU a window instead of 4.6 s, same speed). The sidecar warns in its log if
+    it finds `MKL_NUM_THREADS=1` set. The recordings job had the same pin on its two
+    threads.
   - **Speech over music counts:** a segment goes only if Whisper itself would call it
     silence (no speech *and* unsure), or it is garbage (avg log-prob ≤ −1.5), a loop, or
     a stock hallucination ("Thank you."). The VAD threshold is 0.35. Live captions'
@@ -83,8 +102,9 @@ there). The two quick fixes are also on
     reads), so Whisper spells them the same way and the programme vocabulary knows them.
   - **Model:** `speech_model` (Ads page), base.en by default. A model that is not
     cached falls back to base.en. small.en hears more but costs about four times as
-    much; on this box (4 cores, 8 threads, and the sidecar capped at 1.5 cores by its
-    unit) it cannot keep up live. distil-large-v3 is out of reach without a GPU it can
+    much. That was out of reach on the old box (4 cores, the sidecar capped at 1.5); on
+    this one (14 cores, 28 threads, capped at 5) it has not been measured live with the
+    2 s windows: check the load above before leaving it on. distil-large-v3 is out of reach without a GPU it can
     use (the Quadro K4200 is too old for CTranslate2's CUDA).
   - **Shared with captions:** the words go to master with each decision; with captions
     on and at least 8 s of programme delay, captions use them instead of a second
@@ -591,7 +611,7 @@ Settings (**Save settings**; the mode and sound reach master within a second):
 | | Never mute these programmes (title substrings) | — |
 | How it decides | Sensitivity (cautious ↔ eager) | balanced |
 | | Judges: Jev reads, Claude Haiku looks (new detector), and their daily budget | on, $1 |
-| | Listen to what is said (Whisper), about half a core per source | on |
+| | Listen to what is said (Whisper), about 1.3 cores per source | on |
 | | Whisper model (only cached models load; others fall back to base.en) | base.en |
 | | Longest mute | 300 s |
 | | Lookahead (applies to sources prepared after saving) | 3 s |
@@ -671,6 +691,11 @@ $PY -m admute.lab sheet TAPE START END --step 10 # contact sheets, for labelling
   down), but the programme on air loses its programme memory for ~5 minutes, a game its
   measured lag, and the live overlays still being checked. Restart between breaks, not
   during one.
+- **The detector's unit** (`deploy/vizelvision-admute.service`: environment, CPU quota,
+  memory) is a copy in `~/.config/systemd/user/`, not a link. After changing it:
+  `install -m 0644 deploy/vizelvision-admute.service ~/.config/systemd/user/`, then
+  `systemctl --user daemon-reload`, then the restart above. The same goes for
+  `vizelvision-admute-recordings.service`, without the restart.
 - **Web and master:** changes to the page's routes or settings need a web restart. **Only
   restart web or master with nothing on air**: check `GET /v1/master` (`on_air`,
   `prepared`) and `GET /v1/queue` (`hold`) first, and stop if anything is there. A web
@@ -779,7 +804,8 @@ node tests/browser_ui_ads.cjs <playwright>                                      
 - **New networks and sports.** The model has seen one game (NBC). The known-ads database
   is how sports gets better: every game now teaches it. Leagues other than MLB have no
   play-by-play learning or gate yet (ESPN's feeds could provide both).
-- **Whisper's cost.** About half a core per analysed source with base.en. When a source
+- **Whisper's cost.** About 1.3 cores per analysed source with base.en (a 6 s window
+  every 2 s, four threads; half a core with the old 8 s / 4 s windows). When a source
   falls behind, its oldest windows are dropped and those seconds are judged without words.
 - **The text model predates the windows.** model.json's text weights were fitted on 4 s
   chunk transcripts with captions' filters. Replay, training and scoring read only

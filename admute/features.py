@@ -121,10 +121,17 @@ class Signals:
             s = int(round(t))
             if s < self._next_second:
                 continue
-            vec = self.embed(f) if self.embed else np.zeros(1, np.float32)
             hist = colour_hist(f)
             pic = np.packbits(pic_edges(f))
-            scores = self.scorer(f) if self.scorer else {}
+            if self.embed is None and self.scorer is not None:
+                res = self.scorer(f)
+                if isinstance(res, tuple):
+                    vec, scores = res
+                else:
+                    vec, scores = np.zeros(1, np.float32), res
+            else:
+                vec = self.embed(f) if self.embed else np.zeros(1, np.float32)
+                scores = self.scorer(f) if self.scorer else {}
             with self.lock:
                 while self._next_second <= s:      # a missing second repeats the next one
                     self.emb.append(vec)

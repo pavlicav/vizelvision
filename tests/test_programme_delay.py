@@ -83,6 +83,40 @@ class ProgrammeDelayTests(unittest.TestCase):
         self.assertLessEqual(delay.bytes, 250)
         self.assertEqual(delay.dropped, 8)
 
+    def test_buffer_pool_copier_preserves_data_and_timestamps_with_real_gst(self):
+        try:
+            from roku_stream.master import _gst
+            gst = _gst()
+        except Exception:
+            self.skipTest('needs GStreamer (system python)')
+        from roku_stream.programme_delay import BufferPoolCopier
+        copier = BufferPoolCopier(gst)
+        try:
+            payload = bytes(range(256)) * 16
+            src = gst.Buffer.new_allocate(None, len(payload), None)
+            src.fill(0, payload)
+            src.pts, src.duration = 42_000_000, 16_666_667
+            copied = copier.copy(src)
+            self.assertIsNot(copied, src)
+            self.assertEqual(copied.extract_dup(0, len(payload)), payload)
+            self.assertEqual((copied.pts, copied.duration), (42_000_000, 16_666_667))
+            # Mutating src must not affect the pooled copy
+            src.fill(0, b'\x00' * 16)
+            self.assertEqual(copied.extract_dup(0, 16), payload[:16])
+        finally:
+            copier.close()
+
+    def test_released_video_buffer_is_not_aliased_by_filler(self):
+        delay = self.delay()
+        delay.put('video', Buffer(), 0, 'source')
+        delay.put('video', Buffer(), 100_000_000, 'source')
+        first = delay._next('video', 200_000_000)[0]
+        self.assertIsNot(first, delay.filler)
+        second = delay._next('video', 300_000_000)[0]
+        # Queue drained empty: filler updated as an independent copy, never aliasing released buffer.
+        self.assertIsNotNone(delay.filler)
+        self.assertIsNot(second, delay.filler)
+
 
 if __name__ == '__main__':
     unittest.main()

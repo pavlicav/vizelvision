@@ -209,3 +209,165 @@ class LiveGate:
 
     def stop(self):
         self._stop.set()
+
+
+# ---------------------------------------------------------------- ESPN (NFL, NBA, NHL, WNBA, NCAAF, NWSL)
+
+ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/{path}/summary?event={pk}"
+ESPN_PATHS = {
+    "nfl": "football/nfl",
+    "nba": "basketball/nba",
+    "nhl": "hockey/nhl",
+    "wnba": "basketball/wnba",
+    "ncaaf": "football/college-football",
+    "nwsl": "soccer/usa.nwsl",
+}
+ESPN_BREAK_STATUS = frozenset({"STATUS_HALFTIME", "STATUS_END_PERIOD", "STATUS_END_OF_PERIOD"})
+ESPN_LIVE_TAIL = 25.0       # seconds after observed clock movement during which play is still called "live"
+ESPN_STALE = 60.0           # feed older than this fails open (None)
+
+
+def espn_names_from_summary(summary: dict) -> list[str]:
+    """Team and athlete names from an ESPN event summary, for Whisper's prompt."""
+    names = []
+    header = summary.get("header") or {}
+    comp = (header.get("competitions") or [{}])[0] if isinstance(header, dict) else {}
+    for c in comp.get("competitors") or []:
+        team = c.get("team") or {}
+        names += [team.get("displayName"), team.get("shortDisplayName"), team.get("name")]
+    box = summary.get("boxscore") or {}
+    for team_block in box.get("players") or []:
+        for stat_group in team_block.get("statistics") or []:
+            for entry in stat_group.get("athletes") or []:
+                ath = entry.get("athlete") or {}
+                names.append(ath.get("displayName") or ath.get("shortName"))
+    return [n for n in dict.fromkeys(names) if n]
+
+
+def _espn_last_play_text(summary: dict) -> str:
+    """Short description/type of the latest recorded play, or ''."""
+    drives = summary.get("drives")
+    if isinstance(drives, dict):
+        cur = drives.get("current") or {}
+        plays = cur.get("plays") or []
+        if plays:
+            last = plays[-1]
+            return " ".join(str(x or "") for x in (
+                (last.get("type") or {}).get("text"), last.get("text"))).lower()
+    plays = summary.get("plays") or []
+    if plays and isinstance(plays[-1], dict):
+        last = plays[-1]
+        return " ".join(str(x or "") for x in (
+            (last.get("type") or {}).get("text"), last.get("text"))).lower()
+    return ""
+
+
+class EspnGate:
+    """Stateful live play/break gate for ESPN-tracked sports (NFL, NBA, NHL, WNBA, NCAAF, NWSL).
+
+    Fails open to ``None`` whenever uncertain (between plays, stopped clock, pregame, final,
+    or stale feed). Returns ``"break"`` during halftime / intermission / end-of-period / explicit
+    TV timeouts, and ``"live"`` ONLY while the game clock is actively moving in regulation/OT.
+    """
+
+    def __init__(self, league: str):
+        self.league = league
+        self.state = None          # "live" | "break" | None
+        self.last_obs = None       # (period, clock) of last poll
+        self.clock_moved_at = 0.0  # wall time when clock last changed in-period
+        self.updated = 0.0
+
+    def observe(self, summary: dict, now: float | None = None) -> str | None:
+        now = time.time() if now is None else now
+        self.updated = now
+        header = summary.get("header") or {}
+        comps = header.get("competitions") or []
+        if not comps or not isinstance(comps[0], dict):
+            self.state = None
+            return None
+        status = comps[0].get("status") or {}
+        stype = status.get("type") or {}
+        t_state = (stype.get("state") or "").lower()
+        t_name = (stype.get("name") or "").upper()
+        detail = (stype.get("detail") or stype.get("shortDetail") or "").lower()
+        if t_state != "in":
+            self.state = None
+            self.last_obs = None
+            return None
+        if (t_name in ESPN_BREAK_STATUS or "halftime" in detail or "intermission" in detail
+                or "end of " in detail or detail.startswith("end ")):
+            self.state = "break"
+            self.last_obs = None
+            return "break"
+        play_text = _espn_last_play_text(summary)
+        if "official tv timeout" in play_text or "tv timeout" in play_text or "commercial" in play_text:
+            self.state = "break"
+            return "break"
+        period = status.get("period")
+        clock = status.get("clock")
+        obs = (period, clock)
+        moved = False
+        if self.last_obs is not None and period is not None and clock is not None:
+            prev_p, prev_c = self.last_obs
+            if prev_p == period and prev_c is not None and clock != prev_c:
+                # Countdown sports tick down; soccer (nwsl) ticks up.
+                if (self.league == "nwsl" and clock > prev_c) or (self.league != "nwsl" and clock < prev_c and clock > 0):
+                    moved = True
+                    self.clock_moved_at = now
+        self.last_obs = obs
+        if moved or (self.clock_moved_at and now - self.clock_moved_at <= ESPN_LIVE_TAIL):
+            # Don't claim live if clock hit 0.0 (period just ended) or an explicit timeout was just called.
+            if self.league != "nwsl" and clock == 0:
+                self.state = "break"
+            elif "timeout" in play_text:
+                self.state = None
+            else:
+                self.state = "live"
+        else:
+            self.state = None
+        return self.state
+
+    def __call__(self, wall: float) -> str | None:
+        if not self.updated or abs(wall - self.updated) > ESPN_STALE:
+            return None
+        if self.state == "live" and wall - self.clock_moved_at > ESPN_LIVE_TAIL:
+            return None
+        return self.state
+
+
+class EspnLiveGate:
+    """Polls ESPN's event summary every ``every`` seconds for NFL/NBA/NHL/WNBA/NCAAF/NWSL."""
+
+    def __init__(self, league: str, event_id: int | str, every: float = 8.0, timeout: float = 4.0):
+        self.league, self.pk = league, event_id
+        self.path = ESPN_PATHS[league]
+        self.every, self.timeout = every, timeout
+        self._espn = EspnGate(league)
+        self.names: list[str] = []
+        self.error = None
+        self.updated = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"admute-espn-{league}-{event_id}", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        url = ESPN_SUMMARY.format(path=self.path, pk=self.pk)
+        while not self._stop.is_set():
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "VizelVision/0.2"})
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    summary = json.load(r)
+                self._espn.observe(summary)
+                self.names = espn_names_from_summary(summary)
+                self.updated, self.error = time.time(), None
+            except Exception as exc:
+                self.error = str(exc)
+            self._stop.wait(self.every)
+
+    def __call__(self, wall: float):
+        if not self.updated or time.time() - self.updated > ESPN_STALE:
+            return None
+        return self._espn(wall)
+
+    def stop(self):
+        self._stop.set()

@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("MKL_NUM_THREADS", "1")
+# Not MKL_NUM_THREADS: it pins Whisper's encoder to one thread while the others spin
+# (admute/service.py). The unit's OMP_NUM_THREADS bounds numpy.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
 import argparse
 import json

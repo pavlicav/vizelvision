@@ -19,7 +19,8 @@ import os
 import sys
 import time
 
-os.environ.setdefault("MKL_NUM_THREADS", "1")
+# Not MKL_NUM_THREADS: it pins Whisper's encoder to one thread while the others spin
+# (admute/service.py), and admute.speech and admute.scripts load Whisper through here.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 

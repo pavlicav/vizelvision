@@ -44,15 +44,27 @@ class Scorer:
         self.ad = p["ad"]
         self.show = np.concatenate([p["show"], p["game"], p["news"], p["talk"]])
         self.split = p["split"]
+        self.probe_w = p["probe_w"].astype(np.float32) if "probe_w" in p else None
+        self.probe_b = float(p["probe_b"]) if "probe_b" in p else 0.0
 
     def embed(self, rgb: np.ndarray) -> np.ndarray:
         """rgb: uint8 [224, 224, 3] -> L2-normalised [512]."""
         arr = (rgb.astype(np.float32) / 255.0 - _MEAN) / _STD
-        return self.session.run(None, {self.input: arr.transpose(2, 0, 1)[None]})[0][0].astype(np.float32)
+        v = self.session.run(None, {self.input: arr.transpose(2, 0, 1)[None]})[0][0].astype(np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if n > 0 else v
 
     def scores_of(self, e: np.ndarray) -> dict:
         ad = float((self.ad @ e).max())
-        return {"img_zeroshot3": ad - float((self.show @ e).max()), "img_split": float((self.split @ e).max()) - ad}
+        out = {"img_zeroshot3": ad - float((self.show @ e).max()), "img_split": float((self.split @ e).max()) - ad}
+        if self.probe_w is not None:
+            out["img_probe"] = float(self.probe_w @ e) + self.probe_b
+        return out
+
+    def embed_and_score(self, rgb: np.ndarray) -> tuple[np.ndarray, dict]:
+        """Single ONNX pass returning (L2-normalised 512-d CLIP embedding, prompt scores)."""
+        e = self.embed(rgb)
+        return e, self.scores_of(e)
 
     def __call__(self, rgb: np.ndarray) -> dict:
         return self.scores_of(self.embed(rgb))

@@ -9,7 +9,10 @@ WorkingDirectory=/home/vivian/vizelVision
 # The detector needs numpy and onnxruntime, which the system Python lacks. It is the
 # master's helper, never in its path: stopped or crashed, master leaves the sound alone.
 ExecStart=/home/vivian/miniconda3/bin/python3 -m admute.service --config /home/vivian/vizelVision/config.master.json
-Environment=PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+# OMP_NUM_THREADS=1 keeps numpy on one thread. Do not add MKL_NUM_THREADS: it pins Whisper's
+# encoder to one thread while its other threads spin (docs/ad-mute.md, "It listens").
+# OMP_WAIT_POLICY=passive stops idle OpenMP threads spinning against CPUQuota.
+Environment=PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_WAIT_POLICY=passive
 Nice=10
 CPUQuota=500%
 MemoryMax=2G

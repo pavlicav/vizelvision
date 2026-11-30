@@ -769,6 +769,36 @@ class GateTests(unittest.TestCase):
         g = sports.Gate([(0, 300)], [], False)
         self.assertEqual(g(150), "live")
 
+    def test_espn_gate_live_clock_breaks_and_fail_open(self):
+        from admute import sports
+        def summary(state="in", name="STATUS_IN_PROGRESS", detail="Q2 - 8:15", period=2, clock=495.0, play=""):
+            s = {"header": {"competitions": [{"status": {"period": period, "clock": clock,
+                                                         "type": {"state": state, "name": name, "detail": detail}},
+                                              "competitors": [{"team": {"displayName": "Detroit Pistons", "shortDisplayName": "Pistons"}}]}]}}
+            if play:
+                s["plays"] = [{"type": {"text": play}, "text": play}]
+            return s
+        g = sports.EspnGate("nba")
+        self.assertEqual(sports.espn_names_from_summary(summary()), ["Detroit Pistons", "Pistons"])
+        # First observation: no clock delta yet -> fails open (None)
+        self.assertIsNone(g.observe(summary(clock=500.0), now=1000.0))
+        # Clock ticks down -> live
+        self.assertEqual(g.observe(summary(clock=492.0), now=1008.0), "live")
+        self.assertEqual(g(1015.0), "live")
+        # Stopped clock past ESPN_LIVE_TAIL -> fails open (None)
+        self.assertIsNone(g.observe(summary(clock=492.0), now=1040.0))
+        # Explicit TV timeout -> break
+        self.assertEqual(g.observe(summary(clock=492.0, play="Official TV Timeout"), now=1048.0), "break")
+        # Halftime -> break
+        self.assertEqual(g.observe(summary(name="STATUS_HALFTIME", detail="Halftime", clock=0.0), now=1056.0), "break")
+        # Final -> fails open (None)
+        self.assertIsNone(g.observe(summary(state="post", name="STATUS_FINAL", detail="Final", clock=0.0), now=1064.0))
+        # Stale feed -> fails open (None)
+        g2 = sports.EspnGate("nhl")
+        g2.observe(summary(clock=600.0), now=2000.0)
+        g2.observe(summary(clock=590.0), now=2008.0)
+        self.assertIsNone(g2(2100.0), "stale feed fails open")
+
 
 class SessionGameTests(unittest.TestCase):
     def session(self, resumed=()):
@@ -939,6 +969,39 @@ class DetectorTests(unittest.TestCase):
         self.assertLess(len(det.cuts), before_cuts, "frozen Viterbi prefix trimmed")
         segs = det.decide(985.0, 990.0, settle=False)
         self.assertTrue(segs and all(0.0 <= sg.p_ad <= 1.0 for sg in segs))
+
+    def test_clip_top5_recurrence_and_single_pass_signals(self):
+        rng = np.random.default_rng(42)
+        show_vec = rng.normal(size=512).astype(np.float32)
+        show_vec /= np.linalg.norm(show_vec)
+        ad_vec = rng.normal(size=512).astype(np.float32)
+        ad_vec /= np.linalg.norm(ad_vec)
+        # Single-pass scorer returning (512-d vec, scores) without MobileNetV2 embedder
+        sig = F.Signals(embed=None, scorer=lambda f: (show_vec, {"img_zeroshot3": -0.1}))
+        rgb = np.zeros((1, OV.PIC, OV.PIC, 3), np.uint8)
+        sig.push_rgb(np.array([0.0]), rgb)
+        self.assertEqual(sig.emb[0].shape, (512,))
+        self.assertAlmostEqual(sig.img["img_zeroshot3"][0], -0.1)
+        # Detector in clip_top5 mode separates show (~1.0) from ad (~0.0) and flags exact reruns (>0.90)
+        n = 500
+        emb = np.tile(show_vec, (n, 1))
+        emb[400:430] = ad_vec
+        emb[490:495] = ad_vec  # rerun of ad_vec > 60 s later
+        raw = self.sig(seconds=n, bug_until=0)
+        raw["emb"] = emb
+        m = {**self.model(), "recurrence_mode": "clip_top5", "ad_match_thresh": 0.90}
+        det = D.Detector(m, overlays=OV.Library(catalogue=None))
+        src = D.ArraySource(raw)
+        for edge in range(1, n):
+            det.update(src, float(edge))
+            if edge <= 435:
+                det.label[edge - 1] = 1 if 400 <= edge - 1 < 430 else 0
+                det.settled = edge
+        self.assertGreater(det.feats["recurrence"][350], 0.95, "show matches past show")
+        self.assertLess(det.feats["recurrence"][410], 0.25, "ad does not match past show")
+        self.assertTrue(math.isnan(det.feats["ad_match"][410]), "first airing has no prior ads yet")
+        self.assertGreater(det.feats["ad_match"][492], 0.09, "exact rerun clears 0.90 hinge")
+        self.assertEqual(det.feats["ad_match"][496], 0.0, "show frame stays gated at 0.0 below 0.90 hinge")
 
 
 class CatalogueTests(unittest.TestCase):

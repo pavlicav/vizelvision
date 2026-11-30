@@ -9,7 +9,8 @@ WorkingDirectory=/home/vivian/vizelVision
 # Whisper words, fingerprints, play-by-play labels). Processing a game takes a while, at
 # the lowest priority; the timer simply waits for it.
 ExecStart=/home/vivian/miniconda3/bin/python3 -m admute.recordings sync --config /home/vivian/vizelVision/config.master.json
-Environment=PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+# No MKL_NUM_THREADS: it pins Whisper's encoder to one thread while the other spins.
+Environment=PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 OMP_WAIT_POLICY=passive
 Nice=19
 CPUQuota=400%
 MemoryMax=4G

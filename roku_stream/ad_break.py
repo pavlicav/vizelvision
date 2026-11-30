@@ -77,7 +77,7 @@ from .ad_mix import Mix, MixStore
 from .admute_link import apply_gain
 from .errors import ConfigError
 from .my_ads import Rotation, allowed, append_play, limits_since, card_file, counts, played, read_plays
-from .programme_delay import retimable
+from .programme_delay import BufferPoolCopier, retimable
 from . import promo_overlay
 from .promos import due as promo_due, last_promo, readiness, switched_on
 
@@ -477,6 +477,7 @@ class AdBreak:
         self.lock = threading.Lock()
         self.settings, self.active, self.ads_on, self.admute = None, False, False, None
         self.pip, self.pip_key = None, None
+        self._pip_pool = BufferPoolCopier(self.gst)
         self.card, self.card_key, self.card_error = None, None, None
         c = ((self.W + 1) // 2) * ((self.H + 1) // 2)
         self.blank = self.gst.Buffer.new_wrapped(bytes((16,)) * (self.W * self.H) + bytes((128,)) * (2 * c))
@@ -753,6 +754,7 @@ class AdBreak:
         for reel in (self.reel, self.cued, self.cued_promo, self.cued_join, *self.done):
             if reel is not None:
                 reel.close()
+        self._pip_pool.close()
 
     # ------------------------------------------------------------ the wait fill (the worker's)
     def fill_start(self, pts, length=None):
@@ -1095,7 +1097,7 @@ class AdBreak:
         try:
             if self.pip is None:
                 return retimable(self.gst, base)
-            out = base.copy_deep()
+            out = self._pip_pool.copy(base)
             self.pip.draw(out, live)
             return out
         except Exception:

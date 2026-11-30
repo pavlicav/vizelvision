@@ -458,17 +458,23 @@ class Detector:
         off = self._emb_offset
         idx = s - off
         e = self.emb_raw.a[idx]
-        self.emb_sum = e.astype(np.float64) if self.emb_sum is None else self.emb_sum + e
-        mu = (self.emb_sum / (s + 1)).astype(np.float32)
-        x = e - mu
-        x = x / (np.linalg.norm(x) + 1e-9)
-        self.cen.extend(x[None])
-        if s and s % RECENTER == 0:           # re-centre the memory on today's mean
-            c = self.emb_raw.a[: idx + 1] - mu
-            self.cen.buf[: idx + 1] = c / (np.linalg.norm(c, axis=1, keepdims=True) + 1e-9)
-            if len(self._ad_raw):
-                ac = self._ad_raw.a - mu
-                self._ad_cen.buf[: len(self._ad_raw)] = ac / (np.linalg.norm(ac, axis=1, keepdims=True) + 1e-9)
+        clip_mode = self.m.get("recurrence_mode") == "clip_top5"
+        if clip_mode:
+            x = e / (np.linalg.norm(e) + 1e-9)
+            mu = np.zeros_like(x)
+            self.cen.extend(x[None])
+        else:
+            self.emb_sum = e.astype(np.float64) if self.emb_sum is None else self.emb_sum + e
+            mu = (self.emb_sum / (s + 1)).astype(np.float32)
+            x = e - mu
+            x = x / (np.linalg.norm(x) + 1e-9)
+            self.cen.extend(x[None])
+            if s and s % RECENTER == 0:           # re-centre the memory on today's mean
+                c = self.emb_raw.a[: idx + 1] - mu
+                self.cen.buf[: idx + 1] = c / (np.linalg.norm(c, axis=1, keepdims=True) + 1e-9)
+                if len(self._ad_raw):
+                    ac = self._ad_raw.a - mu
+                    self._ad_cen.buf[: len(self._ad_raw)] = ac / (np.linalg.norm(ac, axis=1, keepdims=True) + 1e-9)
         cen, hist_all = self.cen.a, self.hist.a
         lo, hi = max(off, int(s - MEMORY)), max(off, int(s - FAR))
         rec = col = am = math.nan
@@ -476,7 +482,12 @@ class Detector:
             show = np.array(self.label[lo:hi], np.int8) == 0
             n = int(show.sum())
             if n >= MIN_MEMORY:
-                rec = math.log(float(((cen[lo - off:hi - off] @ x > 0.6) & show).sum()) / n + 0.002)
+                if clip_mode:
+                    sims = cen[lo - off:hi - off][show] @ x
+                    k = min(5, len(sims))
+                    rec = float(np.partition(sims, -k)[-k:].mean())
+                else:
+                    rec = math.log(float(((cen[lo - off:hi - off] @ x > 0.6) & show).sum()) / n + 0.002)
                 col = math.log(float(((hist_all[lo - off:hi - off] @ hist_all[idx] > 0.8) & show).sum()) / n + 0.002)
         h = max(0, s - 60)
         if h:
@@ -485,7 +496,12 @@ class Detector:
                 lo_ad = bisect.bisect_left(self._ad_sec, int(s - AD_MEMORY))
                 hi_ad = bisect.bisect_left(self._ad_sec, h)
                 if hi_ad > lo_ad:
-                    am = float((self._ad_cen.a[lo_ad:hi_ad] @ x).max())
+                    best_ad = float((self._ad_cen.a[lo_ad:hi_ad] @ x).max())
+                    if clip_mode:
+                        thr = float(self.m.get("ad_match_thresh", 0.90))
+                        am = max(0.0, best_ad - thr)
+                    else:
+                        am = best_ad
         self.feats["recurrence"].append(rec)
         if not math.isnan(rec):
             self.warm_from = min(self.warm_from, s)
