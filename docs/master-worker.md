@@ -248,7 +248,11 @@ isolated MediaMTX with `deploy/mediamtx-master.yml`.
 - Tokens remain in worker memory and are never returned in status. Graceful exit
   releases them. After a crash or lost acquisition/release response, a lease can
   remain until its server-side expiry, at most 90 seconds for this worker. Restart
-  starts on fallback and does not reclaim, replay, or retune prior inputs.
+  starts on fallback and does not reclaim, replay, or retune prior inputs. Status
+  `output_id` is new with every output the worker builds (a start, or a rebuild after
+  a failure). The web app reads a change with an input on air as that input lost, and
+  the queue's feed recovery puts the programme back on (see *A master that starts
+  over* in [source-queue.md](source-queue.md)).
 
 ## Validation
 

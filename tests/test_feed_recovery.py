@@ -320,12 +320,9 @@ class FeedRecoveryTests(unittest.TestCase):
         self.assertEqual(self.master.aired, [TV])
 
 
-class RokuWatchTests(unittest.TestCase):
-    """A Roku on air whose player stops while its capture runs on fails like a feed.
-
-    2026-10-12: after Dodgers–Brewers went back to YouTube TV at 20:04, YouTube TV stopped
-    and the Roku City screensaver aired as the game until 20:21, under ad mute's My ads:
-    master saw a healthy capture, so nothing put the game back on."""
+class RokuWatchCase(unittest.TestCase):
+    """A queue whose Roku watch reads self.reading, checks with self.check and presses with
+    self.nudge."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -334,19 +331,29 @@ class RokuWatchTests(unittest.TestCase):
         self.reading = {'playing': True, 'reason': None}
         self.still_playing = False
         self.checks = []
+        self.pressed, self.covered = [], False
         self.queue = SourceQueue(Path(self.tmp.name) / 'queue.json', self.master.take,
                                  lambda *_: {'finished': False, 'status': 'Top 9th'},
                                  poll_seconds=.01, hold_poll_seconds=.01, start_worker=False,
                                  on_air=lambda: self.master.on_air, input_failure=lambda: self.master.failure,
                                  alternates=lambda *_: {'antenna': FOX5},
-                                 roku_player=lambda: self.reading, roku_playing=self.check)
+                                 roku_player=lambda: self.reading, roku_playing=self.check,
+                                 roku_nudge=self.nudge, break_covered=lambda: self.covered)
         self.queue.roku_watch_seconds, self.queue.roku_stopped_seconds = .02, .1
+        self.queue.keep_awake_seconds, self.queue.keep_awake_latest = 100, 200
+        self.queue.keep_awake_retry_seconds = .05
         self.queue.start()
         self.addCleanup(self.queue.close)
 
     def check(self, target):
         self.checks.append(dict(target))
         return self.still_playing
+
+    def nudge(self, key):
+        self.pressed.append(key)
+        if key == 'Down':   # TV Thing's last key is now
+            self.reading = {**self.reading, 'key_age': 0}
+        return {'pressed': True, 'player': 'play'}
 
     def wait(self, check):
         deadline = time.monotonic() + 5
@@ -360,6 +367,14 @@ class RokuWatchTests(unittest.TestCase):
         self.queue.add_target(NFLN, 'now', **kwargs)
         self.queue.resume()
         self.wait(lambda: self.master.aired == [NFLN])
+
+
+class RokuWatchTests(RokuWatchCase):
+    """A Roku on air whose player stops while its capture runs on fails like a feed.
+
+    2026-10-12: after Dodgers–Brewers went back to YouTube TV at 20:04, YouTube TV stopped
+    and the Roku City screensaver aired as the game until 20:21, under ad mute's My ads:
+    master saw a healthy capture, so nothing put the game back on."""
 
     def test_a_held_game_whose_roku_stopped_goes_back_on_from_the_antenna(self):
         self.on_air(hold_end={'until': soon(3600)})
@@ -409,6 +424,81 @@ class RokuWatchTests(unittest.TestCase):
         time.sleep(.2)
         self.assertEqual(self.master.aired, [NFLN, TV])
         self.assertEqual(self.checks, [])
+
+
+
+class KeepAwakeTests(RokuWatchCase):
+    """YouTube TV asks "Are you still watching?" after about four hours without a key and,
+    unanswered, quits to the home screen: 2026-11-15 13:26 and 17:28, FOX off air a minute
+    each time. The watch keeps it awake (Down in a covered break) and answers the prompt."""
+
+    def yttv(self, **reading):
+        self.reading = {'playing': True, 'reason': None, 'state': 'play', 'app': 'YouTube TV',
+                        'key_age': 10, **reading}
+
+    def test_down_waits_for_an_old_key_and_a_covered_break(self):
+        self.on_air(hold_end={'until': soon(3600)})
+        self.yttv(key_age=99)
+        time.sleep(.15)
+        self.yttv(key_age=150)
+        time.sleep(.15)
+        self.assertEqual(self.pressed, [], 'not with the programme full screen, before the latest')
+        self.covered = True
+        self.wait(lambda: self.pressed == ['Down'])
+        time.sleep(.15)
+        self.assertEqual(self.pressed, ['Down'], 'once: the key is new again')
+        self.assertEqual(self.master.aired, [NFLN])
+
+    def test_down_goes_anyway_at_the_latest(self):
+        self.on_air()
+        self.yttv(key_age=201)
+        self.wait(lambda: self.pressed == ['Down'])
+
+    def test_a_refused_down_is_tried_again_later(self):
+        self.on_air()
+        self.covered = True
+        self.yttv(key_age=150)
+        self.nudge = None
+        refusals = []
+
+        def refuse(key):
+            refusals.append(key)
+            return {'pressed': False, 'reason': 'its player is buffer'}
+        self.queue.roku_nudge = refuse
+        self.wait(lambda: len(refusals) >= 2)
+
+    def test_a_paused_player_gets_one_select(self):
+        self.on_air(hold_end={'until': soon(3600)})
+        self.queue.roku_stopped_seconds = 60
+        self.yttv(playing=False, reason='its player is pause', state='pause')
+        self.wait(lambda: self.pressed == ['Select'])
+        time.sleep(.15)
+        self.assertEqual(self.pressed, ['Select'], 'one Select a pause')
+        self.yttv()
+        time.sleep(.1)
+        self.yttv(playing=False, reason='its player is pause', state='pause')
+        self.wait(lambda: self.pressed == ['Select', 'Select'])
+        self.assertEqual(self.master.aired, [NFLN])
+
+    def test_a_paused_player_that_quits_anyway_still_fails_like_a_feed(self):
+        self.on_air(hold_end={'until': soon(3600)})
+        self.yttv(playing=False, reason='its player is pause', state='pause')
+        self.wait(lambda: self.pressed == ['Select'])
+        self.yttv(playing=False, reason='the Roku is in Roku Dynamic Menu', state='close',
+                  app='Roku Dynamic Menu')
+        self.wait(lambda: self.master.aired == [NFLN, FOX5])
+        self.assertEqual(self.pressed, ['Select'])
+
+    def test_other_apps_and_unknown_ages_are_left_alone(self):
+        self.on_air()
+        self.covered = True
+        self.yttv(app='MLB', key_age=500)
+        time.sleep(.15)
+        self.yttv(key_age=None)
+        time.sleep(.15)
+        self.yttv(app='MLB', playing=False, reason='its player is pause', state='pause')
+        time.sleep(.05)
+        self.assertEqual(self.pressed, [])
 
 
 if __name__ == '__main__':

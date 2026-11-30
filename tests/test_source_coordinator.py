@@ -767,6 +767,8 @@ class FakeTvControl:
             return {'cancelled': True}
         if path == 'roku/check':
             return {'playing': True}
+        if path == 'roku/nudge':
+            return {'pressed': True, 'key': body['key'], 'reason': None, 'player': 'play'}
         if path == 'status':
             self.on_poll()
             return {'lanes': {'roku': copy.deepcopy(self.lane)},
@@ -897,10 +899,15 @@ class TvRokuTests(unittest.TestCase):
                 'error': None, 'age_seconds': age, **player}
             return self.roku.player()
 
-        self.assertEqual(reading(), {'playing': True, 'reason': None})
-        self.assertEqual(reading(state='close'), {'playing': False, 'reason': 'its player is close'})
-        self.assertEqual(reading(app={'id': '562859', 'name': 'Roku Dynamic Menu'}),
-                         {'playing': False, 'reason': 'the Roku is in Roku Dynamic Menu'})
+        self.control.lane['roku']['key_age_seconds'] = 14400.5
+        self.assertEqual(reading(), {'playing': True, 'reason': None, 'state': 'play', 'app': 'YouTube TV',
+                                     'key_age': 14400.5})
+        self.assertEqual(reading(state='close'), {'playing': False, 'reason': 'its player is close',
+                                                  'state': 'close', 'app': 'YouTube TV', 'key_age': 14400.5})
+        self.assertEqual(reading(app={'id': '562859', 'name': 'Roku Dynamic Menu'})['reason'],
+                         'the Roku is in Roku Dynamic Menu')
+        self.control.lane['roku']['key_age_seconds'] = None
+        self.assertIsNone(reading()['key_age'], 'an older TV Thing says no age')
         self.assertIsNone(reading(state='close', age=45), 'an old reading says nothing')
         self.assertIsNone(reading(state='close', error='timed out'))
         self.control.lane['roku']['operation'] = {'active': True}
@@ -909,6 +916,14 @@ class TvRokuTests(unittest.TestCase):
         self.control.lane['selection']['manual'] = True
         self.assertIsNone(reading(state='close'), 'not once someone moved it by hand')
         self.assertNotIn('roku/check', [path for path, _ in self.control.calls])
+
+
+    def test_nudge_goes_to_tv_thing_under_our_lock(self):
+        self.assertEqual(self.roku.nudge('Down')['pressed'], True)
+        self.assertEqual(self.control.calls[-1], ('roku/nudge', {'key': 'Down'}))
+        token = self.hold.hold()
+        self.roku.nudge('Select')
+        self.assertEqual(self.control.calls[-1], ('roku/nudge', {'key': 'Select', 'token': token}))
 
 
 class RokuLeaseTests(unittest.TestCase):

@@ -145,12 +145,16 @@ class MasterWorker:
                          "tv_thing_enabled": self.tv_enabled, "roku_enabled": self.roku_enabled,
                          "library_enabled": self.library_enabled, "last_completed": None,
                          "publisher_ready": False, "last_input_failure": None, "recovery": None, "stall": None,
-                         "ident": None, "last_station_id": None}
+                         "ident": None, "last_station_id": None, "output_id": None}
         self.busy = False
         self.publisher_ready = False
         self.publisher_id = None
         self.next_status = 0
         self.output_started = 0
+        # New with every output built: at start, and after a failure rebuilds it (run). Each
+        # starts on fallback with no inputs, so what was on air before is gone; master
+        # control reads a changed output_id as that (SourceCoordinator._observe).
+        self.output_id = None
 
     def _read_publication(self):
         with urlopen(self.config.status_url, timeout=2) as response:
@@ -1390,6 +1394,8 @@ class MasterWorker:
                         self.output_started = time.monotonic()
                         self.publisher_id = None
                         self.next_status = 0
+                        self.output_id = uuid.uuid4().hex
+                        self._publish(output_id=self.output_id)
                     self._tick()
                     if self.publisher_ready and self.output.healthy():
                         backoff = 1

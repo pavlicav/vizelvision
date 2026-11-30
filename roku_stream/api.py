@@ -1340,7 +1340,10 @@ def handler_factory(
                         self._json(HTTPStatus.OK if result else HTTPStatus.NOT_FOUND,
                                    result or {"error": {"code": "not_found", "message": "Unknown show"}})
                     elif path == '/v1/programming/take-current':
-                        self._json(HTTPStatus.ACCEPTED, {'items': [asdict(i) for i in programming.take_current()]})
+                        # At the head of Up next: an OFF AIR backup waiting on the game's final
+                        # must not hold the game itself back (2026-11-26, after a master restart).
+                        self._json(HTTPStatus.ACCEPTED,
+                                   {'items': [asdict(i) for i in programming.take_current(first=True)]})
                     elif path == '/v1/programming/follow-games':
                         changes = programming.follow_games()
                         self._json(HTTPStatus.OK, {**programming.describe(), 'changes': changes})
@@ -1612,7 +1615,8 @@ def serve(config: AppConfig) -> None:
                               upgrade=coordinator.upgrade_queue if coordinator.roku_enabled else None,
                               roku_playing=coordinator.roku_playing if coordinator.roku_enabled else None,
                               roku_player=coordinator.roku_player if coordinator.roku_enabled else None,
-                              gap_fill=coordinator.fill_gap)
+                              roku_nudge=coordinator.roku_nudge if coordinator.roku_enabled else None,
+                              break_covered=coordinator.break_covered, gap_fill=coordinator.fill_gap)
         coordinator.queue = playout
         scheduler = QueueSchedules(playout)
         programming = Programming(config.state_file.with_name('programming.json'), playout,

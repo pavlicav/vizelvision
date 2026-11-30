@@ -136,6 +136,9 @@ SEASONS = {
                      {'from': '2028-12-12', 'to': '2028-12-20'}],
     'cat-tree': [{'from': '12-01', 'to': '01-01'}],
     'festivus': [{'from': '12-23', 'to': '12-23'}],
+    # Pride month (their manifests carry the same window: ident/promos/pride.py SEASON).
+    'pride': [{'from': '06-01', 'to': '06-30'}],
+    'pride-inc': [{'from': '06-01', 'to': '06-30'}],
 }
 _SEASON_DAY = re.compile(r'^(\d{4}-)?\d{2}-\d{2}$|^thanksgiving([+-]\d{1,2})?$')
 

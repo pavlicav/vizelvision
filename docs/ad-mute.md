@@ -46,8 +46,8 @@ there). The two quick fixes are also on
 - **Lookahead:** the detector judges the moment about to air `lookahead` seconds (3 s by
   default, at most 12 s; this station ran 8 s until 10/18) behind its newest frame, or at
   least 5 s with captions on. So it has seen and heard what follows a seam before that
-  sound reaches anyone. Words come 7–10 s after they are said, and Haiku's verdict on them
-  about a second later, so only a long lookahead lets them count at a break's first
+  sound reaches anyone. Words come 7–10 s after they are said, and the judge's verdict on
+  them a moment later (Jev: 0.15 s), so only a long lookahead lets them count at a break's first
   seconds: at 12 s they land before the black frame airs (at 8 s, often just after).
   Late evidence is waited for as long as the lookahead (at least 10 s). Master holds the
   programme lookahead + 1 s in raw frames: at 720p60 about 83 MB a second, 1.1 GB at 13 s
@@ -155,49 +155,85 @@ The sidecar runs the new one only if its model and CLIP
 runs classic and the page says why. A change starts every input's analysis over, with no
 take grace.
 
-#### The transcript judge (new detector)
+#### The judges (new detector)
 
-Claude Haiku 5.5 reads what is said and calls each new piece an ad or the programme
-(`admute/judge.py`, the feature `llm_judge`):
+Two models are asked, and each calls what it gets an ad or the programme
+(`admute/judge.py`). Jev reads what is said (the feature `llm_judge`); Claude Haiku 5.5
+looks at the picture where the detector is unsure (`llm_picture`, below).
 
-- **What it sees:** each chunk Whisper finishes, with the last 32 s of transcript, the
-  newest piece marked, and what is on (an MLB or NFL game, or the programme's title).
-  The prompt is the lab's (`lab.judge`, v3): a sponsor read by the programme's own
-  commentators counts as the programme.
-- **How:** Anthropic's Messages API, `claude-haiku-5-5` with adaptive thinking at medium
-  effort, on three threads of its own. The answer (0-100) becomes the logit of P(ad) for
-  the chunk's seconds. It is late evidence, like the words: seconds not yet frozen are
-  scored again when it comes, and the detector waits for it at most 10 s.
-- **Lab (10/7):** on 1200 balanced chunks of the 14 recordings, AUC 0.978 against
-  0.953-0.958 for Luna (gpt-6-luna), 1.3 s typical, 2.5 s at p95. About 660 calls and 6
-  cents an hour of TV.
+- **What the reader sees:** each chunk Whisper finishes, with the last 32 s of transcript,
+  the newest piece on its own, and what is on (an MLB or NFL game, or the programme's
+  title). A sponsor read by the programme's own commentators counts as the programme.
+- **Jev reads (since 11/16):** TypeSafe's decision model (`jev-1.14.0`,
+  `api.typesafe.ai/v1/systemone`). It answers a yes/no question with a probability, in
+  about 0.15 s, for $0.042 a million input tokens (about 580 a piece). Haiku read until
+  then: 1.3 s typical, 2.8 s at p95, and about four times the price.
+- **Its answer is put on Haiku's scale.** Jev's numbers run lower (a piece Haiku calls 50
+  it calls about 34), and the model's weight for `llm_judge` was fitted on Haiku's. So
+  the answer's logit becomes 1.36 x + 0.92 (`JEV_SCALE`) before the detector sees it: the
+  line that gives the detector the term its own fit with Jev as the reader would, from
+  the lab's 52,928 labelled seconds. Nothing after the judge knows who read. Refit the
+  line if the model is refitted with a different reader.
+- **Haiku reads when Jev cannot:** no `TYPESAFE_API_KEY`, `ADMUTE_READER=haiku` in the
+  detector's environment, a call that fails or takes over 3 s (that piece goes to Haiku at
+  once), or three failed reads in a row (Haiku reads for five minutes, then Jev is tried
+  again). To put Haiku back without a restart, take `TYPESAFE_API_KEY` out of the keys
+  file. The page and the badge say who is reading.
+- **How:** three threads of their own. The answer becomes the logit of P(ad) for the
+  chunk's seconds. It is late evidence, like the words: seconds not yet frozen are scored
+  again when it comes, and the detector waits for it at most 10 s. Haiku, when it reads:
+  Anthropic's Messages API, `claude-haiku-5-5` with adaptive thinking at medium effort,
+  the lab's prompt (`lab.judge`, v3).
+- **Lab:** on 1200 balanced chunks of the 14 recordings, AUC 0.973 for Jev against 0.978
+  for Haiku (the difference is inside the noise; Luna, gpt-6-luna, 0.953-0.958). Second
+  by second, each tape scored by weights fitted on the others: 0.9953 with Jev on Haiku's
+  scale, 0.9956 with Haiku, 0.9938 with no judge. Replayed whole, the tapes come out
+  level (`lab.jev`, `lab.fit`).
+- **Live, in shadow (11/15, two NFL games and local news):** Jev was asked each of
+  Haiku's 1,022 transcript questions after Haiku had answered. Against the seconds the
+  detector knew for other reasons (a known ad or YouTube TV's ad label; a trusted score
+  bug), Jev 0.810 and Haiku 0.811. No call failed; the slowest took 0.44 s.
 - **Settings (How it decides):** `judge` (on/off) and `judge_budget`, dollars a day
-  (default 1): the calls stop for the rest of the day once it is spent. The day's spend is
-  kept in `admute-judge.json`. The page shows calls, cost and speed, or why it is not
-  asking.
-- **Key:** `ANTHROPIC_API_KEY` from the environment, else from the keys file
-  (`admute.keys_file` in the config, or continuity's). It is never logged.
+  (default 1), for both judges together: the calls stop for the rest of the day once it
+  is spent. The day's spend is kept in `admute-judge.json`. The page shows who reads and
+  who looks, each one's calls, cost and speed, or why they are not asking.
+- **Keys:** `ANTHROPIC_API_KEY` (without it neither judge is asked) and `TYPESAFE_API_KEY`
+  (without it Haiku reads too), from the environment, else from the keys file
+  (`admute.keys_file` in the config, or continuity's). They are never logged.
 - **Only the new detector asks:** the classic model has no weight for it. A failed or
   slow call costs only that evidence.
 - **Not when the detector is already sure:** a chunk waits until the detector has its words
   (at most 3 s), and if every second of it is already past ±4 (per-second logit) without
-  Haiku, it is not sent; those seconds count as no evidence, and the answer before is not
-  carried over them. On the 10/18-10/20 traces that left out 61% of the calls (17% on the
-  first NBA game, 83-84% on familiar programmes), and Haiku had turned none of those
-  seconds. The page counts them ("not needed").
+  the judge, it is not sent; those seconds count as no evidence, and the answer before is
+  not carried over them. On the 10/18-10/20 traces that left out 61% of the calls (17% on
+  the first NBA game, 83-84% on familiar programmes), and the judge (Haiku then) had turned
+  none of those seconds. The page counts them ("not needed").
 - **Pictures (`llm_picture`):** a new spot has no words for ~10 s after its black frame
   (the transcript lags), but its pictures are there at once. So where the detector is
   unsure of the newest second (P(ad) 0.1-0.9 on that second alone), or a black frame went
   by in the last 10 s (not inside a muted break that still looks like one: an answer
   changes nothing there), Haiku also gets the page's last three pictures of the input (2 s
   apart) and calls the newest one ad or programme, at low effort, at most once every 2 s
-  per input. Same switch, key and budget as the transcript judge; the page counts these
-  calls separately. Its weight is set by hand (0.85 x the answer's logit: 95 is +2.5),
+  per input. Same switch and budget as the reader; the page counts these calls
+  separately. Its weight is set by hand (0.85 x the answer's logit: 95 is +2.5),
   not learnt yet. On 32 frames from 10/8 (TBS and NBC, labelled by eye) it got 26 of the
   27 clear ones right; $0.00012 a call, 1.3 s typical. Live on 10/8's TBS game it asked
   about once every 4 s (11 cents an hour) until muted breaks were left out, which cut 58%
   of the asks: about 5 cents an hour, at most 22. It was fooled by a highlights ad (MLB
   Shop, game footage and a QR code) like the rest of the detector.
+- **Why Haiku keeps the pictures:** Jev was tried here too, in shadow on 11/15 (1,233
+  picture questions). Against the seconds the detector knew otherwise it scored 0.802 to
+  Haiku's 0.860 (95% range of the difference: -0.084 to -0.036), catching 47% of the known
+  ads to Haiku's 60% with a tenth of the score-bug seconds flagged. Its misses were ads
+  made of the game's own footage. It still runs in shadow on the pictures: each picture
+  question Haiku has answered is also put to Jev, on Jev's own threads, and only written
+  down, to see whether the gap holds on other programmes. The shadow has its own budget
+  ($0.50 a day) and rests after ten failures in a row; `ADMUTE_JEV_SHADOW=0` in the
+  detector's environment turns it off.
+- **The log (`admute-judge-shadow.jsonl`):** one line for each piece Jev reads (its answer
+  as Jev gave it, the words, the input and the wall times of the seconds, so the lines
+  join `admute-trace.jsonl`) and one for each picture question both have answered.
+  `python -m lab.shadow` on the laptop fetches it and reports how Jev is doing.
 
 #### Overlays (`admute/overlays.py`)
 
@@ -318,8 +354,8 @@ looks like a score bug is part of it.
 - **After any unmute,** only a new black frame, or a hard cut into something clearly an
   ad, can mute again (black only until 10/3: that left TBS audible for the rest of a
   break).
-  - Outside games, a black frame up to 10 s before also counts (Haiku hears a new spot
-    ~10 s late).
+  - Outside games, a black frame up to 10 s before also counts (the judge hears a new
+    spot ~10 s late).
   - In an inning break the feed knows about, for 20 s after an unmute, the seconds that
     followed turning out clearly an ad (the same test as the 130 s rule, once the late
     evidence is in) mute again without a seam. On 10/7 and 10/8 that would have undone 8
@@ -554,6 +590,7 @@ Settings (**Save settings**; the mode and sound reach master within a second):
 | | Use MLB's live feed: never mute while play is live | on |
 | | Never mute these programmes (title substrings) | — |
 | How it decides | Sensitivity (cautious ↔ eager) | balanced |
+| | Judges: Jev reads, Claude Haiku looks (new detector), and their daily budget | on, $1 |
 | | Listen to what is said (Whisper), about half a core per source | on |
 | | Whisper model (only cached models load; others fall back to base.en) | base.en |
 | | Longest mute | 300 s |
@@ -585,6 +622,8 @@ Beside the master socket (`state/master-candidate/`):
 | `admute-recordings.json` | training recordings: planned, recording, learnt, and those left out |
 | `admute-recordings-skip.json` | games you cancelled on the page |
 | `admute-frames/<input>/<second>.jpg` | the page's pictures: 256x144, one a second, kept 3 h |
+| `admute-judge.json` | the judges' calls and spend today |
+| `admute-judge-shadow.jsonl` | what Jev read, and Jev beside Haiku on the pictures (rolls over at 20 MB) |
 | `admute-overlays.json` | overlays learnt live (per channel), and what happened to the catalogue's (rejected, strikes) |
 | `admute.sock` | master ↔ detector |
 
@@ -709,6 +748,7 @@ ads are learnt without it too. The lookahead is 5 s, as live with captions on.
 ```bash
 /usr/bin/python3 -m unittest tests.test_admute tests.test_admute_api            # settings, link, policy, worker, routes
 /home/vivian/miniconda3/bin/python3 -m unittest tests.test_admute_text           # words, late evidence, pictures, sessions
+/home/vivian/miniconda3/bin/python3 -m unittest tests.test_admute_judge tests.test_admute_judge_jev   # the judges: Haiku's prompt and budget, Jev reading, its scale, its shadow on pictures
 /home/vivian/miniconda3/bin/python3 -m unittest tests.test_admute_prints         # fingerprints, spots and pods, known ads, show veto, forgetting, game learning, reasons, scripts, cut seams
 /home/vivian/miniconda3/bin/python3 -m unittest tests.test_admute_recordings     # TV-Thing timers: planning, clashes, cancelling, labels
 /home/vivian/miniconda3/bin/python3 -m unittest tests.test_admute_overlays       # overlays: templates, tickers, cuts, live learning, trust, ad label, policy

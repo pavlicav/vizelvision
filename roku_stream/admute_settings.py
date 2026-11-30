@@ -34,9 +34,10 @@ DEFAULTS = {
     # (admute/clip.py) and memoryless warm-up weights for the first minutes after a take.
     # Both use the known-ads database. A change starts each input's analysis over.
     'detector': 'classic',
-    # The new detector's transcript judge: Claude Haiku calls each piece of what is said an
-    # ad or the programme (admute/judge.py; needs ANTHROPIC_API_KEY). Its calls stop for the
-    # day once they have cost judge_budget dollars (about 6 cents an hour of TV).
+    # The new detector's judges: Jev calls each piece of what is said an ad or the
+    # programme, and Claude Haiku the picture where the detector is unsure (admute/judge.py;
+    # needs ANTHROPIC_API_KEY, and TYPESAFE_API_KEY for Jev, without which Haiku reads too).
+    # Their calls stop for the day once they have cost judge_budget dollars.
     'judge': True,
     'judge_budget': 1.0,
     # 0 = cautious (mutes only when sure), 1 = eager.

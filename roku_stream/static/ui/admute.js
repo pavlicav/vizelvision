@@ -298,21 +298,42 @@
       : 'Classic: the detector as it has been. New adds a picture score that knows ads it has never seen and settles faster after a source starts; switching starts each input over.';
   }
 
-  // The transcript judge (admute/judge.py): what it costs today and why it is not asking.
+  // The judges (admute/judge.py): Jev reads what is said, Claude Haiku looks at the picture
+  // (and reads when Jev cannot). Who is doing what, what each cost today, why they are not asking.
   function judgeNote(s, d) {
     const j = d?.judge, row = $('judge-row');
     row.hidden = !('judge' in s);
     if (row.hidden) return;
-    const usd = n => '$' + (+n).toFixed(2);
-    $('judge-note').textContent = !j ? 'The detector sidecar predates the judge: restart vizelvision-admute to use it.'
-      : !s.judge ? 'Off: the new detector goes without it.'
-      : j.why_not ? `Not asking: ${j.why_not}. The new detector uses its weights without the judge.`
-      : !j.used ? 'Ready, but the detector running has no weight for it (the classic one never asks).'
-      : [`Claude Haiku reads what is said (and looks at the picture when the detector is unsure) and calls it ad or programme`,
-         `${j.calls_today} calls today${j.pictures_today ? ` (${j.pictures_today} on pictures)` : ''}, ${usd(j.usd_today)} of ${usd(j.budget)}`,
-         j.skipped_today ? `${j.skipped_today} not needed (the detector was already sure)` : null,
-         j.ms_p50 != null ? `${(j.ms_p50 / 1000).toFixed(1)} s typical, ${(j.ms_p95 / 1000).toFixed(1)} s slow` : null,
-         j.failed ? `${j.failed} failed${j.error ? ' (' + j.error + ')' : ''}` : null].filter(Boolean).join(' · ') + '.';
+    const r = j?.reads, jev = j ? r?.by === 'jev' : true;      // no reads: a sidecar from before Jev (Haiku reads)
+    $('judge-label').textContent = jev ? 'Judges: Jev reads, Claude Haiku looks (new detector)'
+      : 'Judge: Claude Haiku reads and looks (new detector)';
+    const usd = n => '$' + (+n).toFixed(2), small = n => n > 0 && n < 0.001 ? 'under 0.1¢' : n > 0 && n < 0.1 ? (100 * n).toFixed(1) + '¢' : usd(n);
+    const count = n => (+n).toLocaleString('en-US');
+    const secs = ms => (ms / 1000).toFixed(ms < 950 ? 2 : 1) + ' s';     // Jev answers in a fraction of a second
+    const speed = x => x?.ms_p50 != null ? `${secs(x.ms_p50)} typical, ${secs(x.ms_p95)} slow` : null;
+    const each = () => {
+      const byHaiku = r.calls_today - r.jev_calls_today;        // pieces Haiku read today (before Jev, or for it)
+      const did = [j.pictures_today ? `${count(j.pictures_today)} pictures` : null, byHaiku ? `${count(byHaiku)} read` : null].filter(Boolean);
+      return [
+        jev ? 'Jev reads what is said, and Claude Haiku looks at the picture when the detector is unsure; each calls it ad or programme'
+            : `Claude Haiku reads what is said, and looks at the picture when the detector is unsure, and calls it ad or programme. Jev is not reading: ${r.why_haiku}`,
+        r.jev_calls_today ? ['Jev: ' + count(r.jev_calls_today) + ' read today', small(r.jev_usd_today), jev ? speed(r) : null].filter(Boolean).join(', ') : null,
+        did.length ? ['Claude Haiku: ' + did.join(' and '), small(Math.max(0, j.usd_today - r.jev_usd_today)), speed(j.looks)].filter(Boolean).join(', ') : null,
+        `${usd(j.usd_today)} of ${usd(j.budget)} today`,
+        j.skipped_today ? `${count(j.skipped_today)} not needed (the detector was already sure)` : null,
+        r.jev_failed ? `Jev failed ${count(r.jev_failed)} (Haiku read those)${r.jev_error ? ': ' + r.jev_error : ''}` : null,
+        j.failed ? `${j.failed} failed${j.error ? ' (' + j.error + ')' : ''}` : null];
+    };
+    const before = () => [`Claude Haiku reads what is said (and looks at the picture when the detector is unsure) and calls it ad or programme`,
+      `${j.calls_today} calls today${j.pictures_today ? ` (${j.pictures_today} on pictures)` : ''}, ${usd(j.usd_today)} of ${usd(j.budget)}`,
+      j.skipped_today ? `${j.skipped_today} not needed (the detector was already sure)` : null,
+      j.ms_p50 != null ? `${(j.ms_p50 / 1000).toFixed(1)} s typical, ${(j.ms_p95 / 1000).toFixed(1)} s slow` : null,
+      j.failed ? `${j.failed} failed${j.error ? ' (' + j.error + ')' : ''}` : null];
+    $('judge-note').textContent = !j ? 'The detector sidecar predates the judges: restart vizelvision-admute to use them.'
+      : !s.judge ? 'Off: the new detector goes without them.'
+      : j.why_not ? `Not asking: ${j.why_not}. The new detector uses its weights without the judges.`
+      : !j.used ? 'Ready, but the detector running has no weight for them (the classic one never asks).'
+      : (r ? each() : before()).filter(Boolean).join(' · ') + '.';
   }
 
   function fill(s) {

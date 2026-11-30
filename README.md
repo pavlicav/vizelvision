@@ -81,8 +81,8 @@ Full detail is in [docs/ad-mute.md](docs/ad-mute.md).
    - **Sound:**
      - Whisper's transcript: ad wording, and the programme's own vocabulary;
      - audio fingerprints of ads it has heard before.
-   - **Claude Haiku** reads the transcript (and, when the detector is unsure, a few
-     frames) and calls it ad or programme.
+   - **Jev** reads the transcript and **Claude Haiku** looks at a few frames when the
+     detector is unsure; each calls it ad or programme.
    - **MLB's live play-by-play** says when an inning break starts.
 3. **Weigh it.** One logistic model turns the evidence into a probability that each second
    is an ad. A Viterbi pass over the black frames and cuts decides where breaks start and end.
@@ -425,7 +425,7 @@ title, target, start, end}` or `{mode: "game", game: {league, game_pk, game_date
 target, backup, backup_title, start, end}` (`league` is `mlb`, `nfl` or `nba`;
 `target` is optional only for MLB). `GET /v1/sports/games?league=nfl&date=YYYY-MM-DD`
 lists games with `game_id`, networks and a `suggested_target`. `DELETE /v1/programming/shows/<id>` removes a
-show. `POST /v1/programming/take-current` queues the current segment.
+show. `POST /v1/programming/take-current` queues the current segment at the head of Up next.
 `GET /v1/playback[?until=ISO]` returns the projection (default 24 h, up to 8 days):
 `segments` of `{start, end, title, kind, target, game, estimated, notes, item}`, where
 `kind` is `game`, `block`, `show`, `backup`, `off_air`, `recording`, `manual` or `ident`, and

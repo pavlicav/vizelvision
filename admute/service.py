@@ -132,7 +132,8 @@ class Source:
 
     def image(self, name, s, edge=math.inf):
         """A picture score (admute/clip.py) of second s, or NaN where none was scored; for
-        llm_judge and llm_picture, Haiku's answer (admute/judge.py), once it has come."""
+        llm_judge and llm_picture, the judges' answers (admute/judge.py: Jev reads, Haiku
+        looks), once they have come."""
         if name in (J.FEATURE, J.PICTURE):
             answers = None if self.session is None else (
                 self.session.judged if name == J.FEATURE else self.session.pictured)
@@ -203,7 +204,7 @@ class Session:
         self.gen += 1                # Whisper results for an earlier timeline are dropped
         self.speech = []             # [(t0, t1, words)] transcribed, in order
         self.judged = {}             # second -> llm_judge (the judge's logit), as answers come
-        self.judging = {}            # chunk index (or ("picture", s)) -> its first second, while Haiku is asked
+        self.judging = {}            # chunk index (or ("picture", s)) -> its first second, while its judge is asked
         self.judge_wait = []         # chunks heard, waiting for the detector to have their words (_judge_ready)
         self.pictured = {}           # second -> llm_picture (Haiku's logit for the pictures), as answers come
         self.picture_at = -math.inf  # the last second whose pictures were sent
@@ -242,6 +243,14 @@ class Session:
         if self.wall_off is not None:
             return t + self.wall_off
         return self.edge_wall - (self.edge - t)
+
+    def _when(self, **times):
+        """This input and these input times as wall times, for the judges' log
+        (admute/judge.py): its lines join admute-trace.jsonl on them."""
+        try:
+            return {"input": self.key[:8], **{k: round(self.wall(t), 1) for k, t in times.items()}}
+        except Exception:
+            return None
 
     def _note_arrival(self, t):
         off = time.time() - t
@@ -372,7 +381,9 @@ class Session:
             with self.lock:
                 self.judging.pop(i, None)
             return
-        svc.judge.submit(lambda p: self._judged(gen, i, t0, t1, p), chunks, at, what)
+        done = lambda p: self._judged(gen, i, t0, t1, p)                      # noqa: E731
+        done.meta = self._when(t0=t0, t1=t1)                                  # for the judges' log
+        svc.judge.submit(done, chunks, at, what)
 
     def _judged(self, gen, i, t0, t1, p):
         with self.lock:
@@ -422,7 +433,9 @@ class Session:
         if not jpegs:
             self._pictured(gen, s, math.nan)
             return
-        self.service.judge.submit_picture(lambda p: self._pictured(gen, s, p), jpegs, what)
+        done = lambda p: self._pictured(gen, s, p)                            # noqa: E731
+        done.meta = self._when(t=s)
+        self.service.judge.submit_picture(done, jpegs, what)
 
     def _pictured(self, gen, s, p):
         with self.lock:
@@ -618,8 +631,16 @@ class Session:
              "txt_show_vocab": "not the programme's words", "txt_ad_vocab": "ads' words", "txt_you": "talks to you",
              "fp_known": "a known ad", "fp_repeat": "repeats an earlier ad", "fp_show": "show sound",
              "ov_score": "score bug on screen", "ov_logo": "network logo on screen", "ov_ad": "an ad label on screen",
-             "img_zeroshot3": "looks like an ad", "img_split": "split-screen", J.FEATURE: "Haiku hears an ad",
+             "img_zeroshot3": "looks like an ad", "img_split": "split-screen", J.FEATURE: "Jev hears an ad",
              J.PICTURE: "Haiku sees an ad"}
+
+    def plain(self, name: str) -> str:
+        """A feature in the badge's words. Whoever reads the transcript now is named (Jev;
+        Haiku when Jev cannot: judge.reader)."""
+        if name == J.FEATURE:
+            reader = getattr(self.service.judge, "reader", None)
+            return f"{reader() if reader else 'Jev'} hears an ad"
+        return self.PLAIN.get(name, name)
 
     def why(self, span=None) -> list:
         """[headline, detail] for the moment about to air: how sure, and what says so."""
@@ -654,7 +675,7 @@ class Session:
         groups = {g: sum(v for n, v in contrib.items() if n in names) for g, names in self.GROUPS.items()}
         top = max(groups, key=groups.get) if groups else "picture"
         lead = sorted((v, n) for n, v in contrib.items() if v > 0.3)[::-1][:2]
-        detail = " + ".join(self.PLAIN.get(n, n) for _, n in lead) or "the evidence together"
+        detail = " + ".join(self.plain(n) for _, n in lead) or "the evidence together"
         if span is not None and span.seam in ("black", "cut"):
             detail += " · black frame" if span.seam == "black" else " · at a cut"
         gate = self._gate(self.aired) if self.base is not None else None

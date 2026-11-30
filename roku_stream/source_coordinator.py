@@ -36,6 +36,14 @@ ROKU_FASTEST = 10
 # navigating, after a brief check: the same app, its player playing, and a moving picture.
 # Queue actions that reattach a Roku still playing their target instead of navigating.
 RESUMES = ('_queue', '_preroll', '_upgrade')
+# A master worker that starts over (restarted, or its output rebuilt after a failure) comes
+# back on fallback with nothing on air and no memory of what was: on 2026-11-26 at 21:04 a
+# restart mid-game left Chiefs at Bills on the test card for 4m47s, until it was taken again
+# by hand. The input that was on air is then reported lost, as a failed feed, so the queue's
+# feed recovery puts its programme back on (_observe, input_failure). Only reads in these
+# states say what master has on air; starting, reconnecting and stopping ones do not.
+WORKER_UP = ('live', 'fallback')
+STARTED_OVER = 'The master worker started over'
 
 
 class SourcePrepareError(MasterStreamError):
@@ -107,9 +115,35 @@ class SourceCoordinator:
         # A queue entry's YouTube TV navigation is stopped at this wall time (None: no limit).
         self.deadline = None
         self.late = threading.Event()
+        # What master last read with (its output_id, the input on air or recovering), and an
+        # input lost when the output changed under it, in master's input-failure shape (_observe).
+        self.seen_lock = threading.Lock()
+        self._seen = None
+        self._lost = None
+
+    def _observe(self, state):
+        """Note master's output and what it has on air, from a status read. When the output
+        changed (the worker restarted, or rebuilt its output) with an input on air, that input
+        is lost: nothing the worker had survives. input_failure reports it then, and the
+        queue's feed recovery takes it up only if it still watches that input (not paused,
+        no manual fallback since). A worker without output_id is never read as starting over."""
+        if state.get('state') not in WORKER_UP:
+            return
+        output = state.get('output_id')
+        current = state.get('on_air') or (state.get('recovery') or {}).get('target')
+        with self.seen_lock:
+            seen, self._seen = self._seen, (output, copy.deepcopy(current))
+            lost = seen and seen[0] != output and seen[1] and (current or {}).get('id') != seen[1].get('id')
+            if not lost:
+                return
+            self._lost = {'target': seen[1], 'error': STARTED_OVER, 'at': time.time(), 'was_on_air': True}
+        logging.getLogger(__name__).warning(
+            'The master worker started over (output %s, was %s) with %s on air: reported lost for feed recovery',
+            output, seen[0], json.dumps({k: v for k, v in seen[1].items() if k in ('id', 'source_id', 'channel_id')}))
 
     def status(self):
         state = self.master.request()
+        self._observe(state)
         with self.state_lock:
             if self.operation:
                 state['operation'] = copy.deepcopy(self.operation)
@@ -432,6 +466,15 @@ class SourceCoordinator:
         """The on-air watch: what TV Thing last read from the Roku's player, or None."""
         return self.roku.player() if self.roku_enabled else None
 
+    def roku_nudge(self, key):
+        """The keep-awake: key on the Roku without moving it (TvRoku.nudge), or None."""
+        return self.roku.nudge(key) if self.roku_enabled else None
+
+    def break_covered(self):
+        """Whether My ads covers a break on air (an ad, a promo or the break card), so the
+        programme shows only in its corner window, if at all."""
+        return ((self.master.request().get('my_ads') or {}).get('state')) in ('ad', 'promo', 'card')
+
     def _resume_roku(self, target):
         """The Roku still plays target, though its verification lapsed or the capture
         restarted. A feed that failed is nearly always a blip in the capture card, not the
@@ -624,14 +667,23 @@ class SourceCoordinator:
 
     def on_air(self):
         """What master shows, for the queue: None for the test card."""
-        return self.master.request().get('on_air')
+        state = self.master.request()
+        self._observe(state)
+        return state.get('on_air')
 
     def input_failure(self):
         """Master's last input failure, for the queue's feed recovery: {'target': {'id', ...},
         'error', 'at', 'was_on_air', 'recovering'}, or None. 'recovering': master is still
-        waiting for that input on the test card (its stall recovery), not done with it."""
+        waiting for that input on the test card (its stall recovery), not done with it.
+        An input lost when the worker started over (_observe) counts, unless master has
+        failed one since."""
         state = self.master.request()
+        self._observe(state)
         failure = state.get('last_input_failure')
+        with self.seen_lock:
+            lost = self._lost
+        if lost and (not failure or (failure.get('at') or 0) <= lost['at']):
+            failure = lost
         if not failure:
             return failure
         recovering = ((state.get('recovery') or {}).get('target') or {}).get('id')

@@ -25,6 +25,9 @@ from datetime import datetime, timedelta, timezone
 UNKNOWN_LENGTH = timedelta(minutes=30)
 # An entry released this long after it was due joins in progress (source_queue.LATE).
 LATE = timedelta(seconds=60)
+# A game on air gone final whose final score has had its time stays on until the queue's next
+# check of it (15 s for a held take): projected this long yet, so it is not dropped meanwhile.
+FINAL_LEFT_AT_LEAST = timedelta(seconds=30)
 OFF_AIR = {'source_id': 'off-air', 'channel_id': 'off-air'}
 # Sources whose channel id is a game's id (NFL, NHL and NWSL on ESPN, MLB gamePk).
 GAME_SOURCES = {'thursday-night-football': 'nfl', 'sunday-ticket': 'nfl', 'mlb': 'mlb', 'nhl': 'nhl', 'nwsl': 'nwsl'}
@@ -381,6 +384,23 @@ def _same(a, b):
     return bool(a and b) and all((a.get(k) or None) == (b.get(k) or None) for k in ('source_id', 'channel_id', 'date'))
 
 
+def _on_until(end, game, now, queue):
+    """When a game on air leaves it. Gone final, it stays on for its final score (the queue's
+    final buffer, until its next check of the game), so it is still what is on now, never
+    ending at or before now. On 2026-11-27 the projection dropped Nebraska–Iowa at its final,
+    three minutes before it left air, and the sports break cued then said "That was the Red
+    Wings and the Blue Jackets. Coming up: the Broncos and the Steelers." """
+    if end is None or end > now:
+        return end
+    try:
+        left = queue.final_left(game.get('league'), game.get('game_pk'))
+    except Exception:  # A queue without finals: the whole buffer.
+        left = None
+    if left is None:
+        left = getattr(queue, 'final_buffer_seconds', 0) or 0
+    return now + max(timedelta(seconds=left), FINAL_LEFT_AT_LEAST)
+
+
 def _current(now, status, items, on_air, game_end, length, label, colors, queue):
     """What is on master now, and how it ends: a held game or take, a file, or live."""
     hold = status.get('hold')
@@ -390,7 +410,8 @@ def _current(now, status, items, on_air, game_end, length, label, colors, queue)
     key = aired.schedule_key if aired else None
     if hold and hold.get('game'):
         return Program(hold['game'].get('title') or '', 'game', hold.get('target'), since,
-                       game_end(hold['game']), True, hold['game'], source='queue', rank=HELD, item=mine)
+                       _on_until(game_end(hold['game']), hold['game'], now, queue), True, hold['game'],
+                       source='queue', rank=HELD, item=mine)
     if hold and hold.get('until'):
         return Program(aired.title if aired and aired.title else '', 'manual', hold.get('target'), since,
                        datetime.fromisoformat(hold['until']), True, source='queue', rank=HELD, item=mine)
@@ -410,7 +431,7 @@ def _current(now, status, items, on_air, game_end, length, label, colors, queue)
     kind, ref = queue._schedule_kind(aired) if aired else (None, None)
     if aired and aired.game:  # A scheduled game, or a game queued by hand: on until its final.
         return Program(aired.title or aired.game.get('title') or '', 'game', on_air, since,
-                       game_end(aired.game, since), True, aired.game, source='queue',
+                       _on_until(game_end(aired.game, since), aired.game, now, queue), True, aired.game, source='queue',
                        rank=getattr(queue, '_rank', lambda item: NORMAL)(aired), item=mine, key=key)
     return Program((aired.title or (aired.program or {}).get('title') or '') if aired else '', kind or 'manual',
                    on_air, since, color=colors.get(ref), source='queue' if aired else 'schedule', item=mine, key=key)

@@ -113,6 +113,18 @@ RECOVERY_MIN_LEFT = timedelta(seconds=60)
 # Dodgers–Brewers until 20:21, under ad mute's My ads.
 ROKU_WATCH_SECONDS = 10
 ROKU_STOPPED_SECONDS = 20
+# The keep-awake, in the same watch. YouTube TV asks "Are you still watching?" after about
+# four hours without a key and, unanswered, quits to the Roku's home screen: 2026-11-15 at
+# 13:26 and 17:28 FOX went off air for a minute each time, each four hours after the last
+# navigation. Once TV Thing's last key on the Roku is KEEP_AWAKE_SECONDS old, Down (the
+# player's info overlay, gone in seconds; no pause, seek or exit) is pressed in a break My
+# ads covers (the programme only in its corner window), or anyway at KEEP_AWAKE_LATEST. A
+# YouTube TV player that reads paused on air (the prompt pauses it) gets one Select, which
+# answers it. Both through TV Thing's roku/nudge, which leaves the selection verified.
+KEEP_AWAKE_SECONDS = 3 * 3600
+KEEP_AWAKE_LATEST = 3 * 3600 + 45 * 60
+KEEP_AWAKE_RETRY_SECONDS = 300
+KEEP_AWAKE_APPS = ('YouTube TV',)
 # The station ID only plays whole: an entry queued inside its last 30 s goes without.
 IDENT_WINDOW = 3
 # An entry queued "now" releases this soon, at the head of Up next.
@@ -160,7 +172,8 @@ class SourceQueue(PlayoutQueue):
                  on_hold_end=None, hold_poll_seconds=15, ident=None, ident_seconds=IDENT_SECONDS,
                  on_air=None, game_on=None, hold_lost_seconds=HOLD_LOST_SECONDS, input_failure=None,
                  final_buffer_seconds=FINAL_BUFFER_SECONDS, ready=None, stop_preroll=None, schedule_now=None,
-                 alternates=None, upgrade=None, roku_playing=None, roku_player=None, rank=None, gap_fill=None):
+                 alternates=None, upgrade=None, roku_playing=None, roku_player=None, rank=None, gap_fill=None,
+                 roku_nudge=None, break_covered=None):
         """preroll(item) prepares a Roku or library entry without taking it: 'prepared', or
         'skipped' when the Roku is on air; a library cue returns {'outcome', 'input_id'}.
         A failed Roku preparation is retried before blocking.
@@ -185,6 +198,9 @@ class SourceQueue(PlayoutQueue):
         roku_player() is what TV Thing last read from the Roku's player ({'playing', 'reason'},
         or None when unknown): a Roku on air that stops playing, though its capture runs on (a
         screensaver, the home screen), fails like a feed once roku_playing confirms it.
+        roku_nudge(key) presses Down or Select on the Roku without moving it, and
+        break_covered() says whether My ads covers a break on air: the keep-awake
+        (_keep_awake, KEEP_AWAKE_SECONDS).
         Warm-ups (_warm_step) prepare through preroll too. ready(target) says whether the Roku
         holds a fresh preparation of target, so none is needed; stop_preroll(item_id) stops a
         warm-up still running when something else is due; schedule_now() is the schedule's
@@ -231,6 +247,12 @@ class SourceQueue(PlayoutQueue):
         # feed recovery takes it up: {'target': {'id', ...}, 'error', 'was_on_air'}.
         self._roku_stopped = None
         self.roku_watch_seconds, self.roku_stopped_seconds = ROKU_WATCH_SECONDS, ROKU_STOPPED_SECONDS
+        self.roku_nudge, self.break_covered = roku_nudge, break_covered
+        self.keep_awake_seconds, self.keep_awake_latest = KEEP_AWAKE_SECONDS, KEEP_AWAKE_LATEST
+        self.keep_awake_retry_seconds = KEEP_AWAKE_RETRY_SECONDS
+        # The keep-awake: when Down was last tried (monotonic), and the input on air whose
+        # paused player has had its Select (until it reads playing again).
+        self._awake_tried = self._answered = None
         self._watch_thread = None
         self._watch_stop = threading.Event()
         # The live entry the queue last put on air without a hold: {'item_id', 'input_id'}.
@@ -293,6 +315,8 @@ class SourceQueue(PlayoutQueue):
                     since = None
                     continue
                 reading = self.roku_player()
+                if reading:
+                    self._keep_awake(on_air, reading)
                 if not reading or reading.get('playing') is not False:
                     since = None
                     continue
@@ -313,6 +337,52 @@ class SourceQueue(PlayoutQueue):
                     self._condition.notify_all()
             except Exception as exc:  # The watch must not die.
                 log.warning('Roku watch: %s', exc)
+
+    def _keep_awake(self, on_air, reading):
+        """YouTube TV on air kept from asking "Are you still watching?" (KEEP_AWAKE_SECONDS):
+        Down once TV Thing's last key is old, in a break My ads covers or at the latest
+        anyway; one Select for a player that reads paused. Failing only logs: a Roku that
+        quits all the same fails like a feed, as before."""
+        if self.roku_nudge is None or reading.get('app') not in KEEP_AWAKE_APPS:
+            return
+        log, now = logging.getLogger(__name__), time.monotonic()
+        if reading.get('state') == 'pause':
+            if self._answered == on_air.get('id'):
+                return
+            self._answered = on_air.get('id')
+            key, why = 'Select', 'its player paused: YouTube TV asking "Are you still watching?"'
+        else:
+            if reading.get('playing') is True:
+                self._answered = None
+            age = reading.get('key_age')
+            if (reading.get('playing') is not True or type(age) not in (int, float)
+                    or age < self.keep_awake_seconds
+                    or (self._awake_tried is not None and now - self._awake_tried < self.keep_awake_retry_seconds)):
+                return
+            covered = self._break_covered()
+            if not covered and age < self.keep_awake_latest:
+                return
+            self._awake_tried = now
+            key = 'Down'
+            why = f'no key for {age / 3600:.1f} h; ' + ('in a break My ads covers' if covered else 'no covered break in time')
+        try:
+            result = self.roku_nudge(key) or {}
+        except Exception as exc:  # The watch must not die.
+            log.warning('Keep-awake: could not press %s on the Roku (%s): %s', key, why, exc)
+            return
+        if result.get('pressed'):
+            log.warning('Keep-awake: pressed %s on the Roku on air (%s); its player is now %s',
+                        key, why, result.get('player'))
+        else:
+            log.warning('Keep-awake: %s not pressed on the Roku (%s): %s', key, why, result.get('reason'))
+
+    def _break_covered(self):
+        if self.break_covered is None:
+            return False
+        try:
+            return self.break_covered() is True
+        except Exception:  # Unknown: wait for the latest.
+            return False
 
     def _stopped_on_air(self, on_air, input_id):
         """The watch's record when the Roku input on air, input_id, stopped playing."""
@@ -582,6 +652,13 @@ class SourceQueue(PlayoutQueue):
         return {**status, 'finished': False,
                 'summary': f"{status.get('summary') or status.get('status') or 'Final'} · "
                            f"on for the final score, {minutes} more min"}
+
+    def final_left(self, league, game_pk):
+        """Seconds a game the queue has seen final stays on air for its final score
+        (_game_over), or None when it has not seen it final."""
+        with self._condition:
+            seen = self._finals.get(f'{league or "mlb"}:{game_pk}')
+        return None if seen is None else max(0., self.final_buffer_seconds - (time.monotonic() - seen))
 
     def status(self):
         with self._condition:
@@ -888,6 +965,42 @@ class SourceQueue(PlayoutQueue):
                                  + f'passed over at {at} for {item.title or "what follows"}')
             other.prerolled_at = other.prepared_input_id = None
         logging.getLogger(__name__).warning('Passed over blocked recordings for %s: %s', item.title or item.channel,
+                                            json.dumps([o.title or o.channel for o in ahead]))
+        self._save_locked()
+        self._condition.notify_all()
+        return True
+
+    def _pass_stale_returns_locked(self, on_air):
+        """A game's return to the schedule (a regular after_game entry) waits for the final of
+        the game on air, so an overrunning game is not cut off by the game starting after it.
+        Once that game has left air (a take by hand replaced it) and master is free, the
+        scheduled game already under way right behind the returns goes on: they are passed
+        over. On 2026-11-27 NHK's and OFF AIR's returns after Maple Leafs–Bruins, cut at 14:26
+        for Nebraska–Iowa by hand, kept the Red Wings game (due 15:00, prepared early) behind
+        them on the test card from Iowa's final at 15:21 until it was put on by hand. True when
+        it acted."""
+        if self._airing is not None or self.hold is not None or not self._master_free(on_air):
+            return False  # A live program the queue put on air may still be the game they wait for.
+        timed = self._lanes_locked()[0]
+        ahead = []
+        for item in timed:
+            if item.release_type != 'after_game' or not self._regular(item):
+                break
+            ahead.append(item)
+        if not ahead or len(ahead) == len(timed):
+            return False
+        now = utc_now()
+        game = timed[len(ahead)]
+        if self._under_way_locked([game], now) is None:
+            return False
+        at = now.astimezone().strftime('%-H:%M')
+        for other in ahead:
+            other.status, other.gate_status, other.completed_at = 'skipped', 'passed', now.isoformat()
+            other.gate_detail = (f'{other.after_game_title or "Its game"} is no longer on air · '
+                                 f'passed over at {at} for {game.title or "the game under way"}')
+            other.prerolled_at = other.prepared_input_id = None
+        logging.getLogger(__name__).warning('Passed over returns after a game no longer on air for %s: %s',
+                                            game.title or game.channel,
                                             json.dumps([o.title or o.channel for o in ahead]))
         self._save_locked()
         self._condition.notify_all()
@@ -1786,6 +1899,7 @@ class SourceQueue(PlayoutQueue):
                 if not self.paused:
                     self._pass_blocked_locked()
                     self._pass_blocked_fill_locked(on_air)
+                    self._pass_stale_returns_locked(on_air)
                 timed, fill = self._lanes_locked()
                 if (not self.paused or self.hold is not None) and self._cut_locked(timed):
                     timed, fill = self._lanes_locked()

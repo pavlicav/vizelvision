@@ -39,7 +39,7 @@ PROMOS = ('time-temp', 'watching', 'only-on', 'legal', 'press-start', 'metro', '
           'heure-decimale', 'cat-witching-hour', 'basketball', 'hockey', 'all-are-welcome',
           'wnba', 'mnba', 'non-denom', 'elca', 'presbyterian', 'shinto',
           'robot', 'lds', 'shaadi', 'cat-leaf-pile', 'guest-of-honor', 'hand-turkey',
-          'thanksgiving-annotated')
+          'thanksgiving-annotated', 'mnfl', 'pride', 'pride-inc')
 BUILD = IDENT / 'build' / 'promos'
 LOUDNESS, TRUE_PEAK = id_build.LOUDNESS, id_build.TRUE_PEAK
 VERSION = 1
@@ -113,12 +113,15 @@ def verify(path, expected):
 
 def manifest(promo_id, loudness):
     picture = module(promo_id)
-    return {'id': promo_id, 'version': VERSION, 'name': picture.NAME, 'kind': picture.KIND, 'order': picture.ORDER,
+    made = {'id': promo_id, 'version': VERSION, 'name': picture.NAME, 'kind': picture.KIND, 'order': picture.ORDER,
             'description': picture.DESCRIPTION, 'duration': picture.DURATION, 'file': f'{promo_id}.mp4',
             'still': f'{promo_id}.png', 'still_at': picture.STILL_AT, 'overlays': picture.OVERLAYS,
             'voice': getattr(picture, 'VOICE', None), 'leagues': list(getattr(picture, 'LEAGUES', ())),
             'loudness': {'input': loudness['input_i'], 'target': LOUDNESS},
             'built_at': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
+    if getattr(picture, 'SEASON', None):     # its own window of dates (promos.py: it wins over SEASONS)
+        made['season'] = picture.SEASON
+    return made
 
 
 def still(promo_id, t, out, live=False):

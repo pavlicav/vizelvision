@@ -206,7 +206,8 @@ run(async browser => {
   assert.equal(await t.page.locator('#judge-row').isHidden(), true, 'nor the judge');
   await t.ctx.close();
 
-  // The transcript judge: saved with the settings; the page says what it costs, or why it is not asking.
+  // The judges: saved with the settings; the page says what they cost, or why they are not asking.
+  // First a sidecar from before Jev (no `reads`): Haiku does both.
   const judge = {model: 'claude-haiku-5-5', effort: 'medium', calls_today: 412, usd_today: 0.0371, budget: 1, queued: 0,
                  dropped: 0, failed: 0, error: null, ms_p50: 1300, ms_p95: 2500, why_not: null, on: true, used: true};
   const judging = extra => F => {
@@ -219,6 +220,7 @@ run(async browser => {
   assert.equal(await t.page.locator('#judge').isChecked(), true);
   assert.equal(await t.page.locator('#judge-budget').inputValue(), '1');
   assert.match(await t.page.locator('#judge-note').textContent(), /412 calls today, \$0\.04 of \$1\.00 · 1\.3 s typical, 2\.5 s slow\.$/);
+  assert.equal(await t.page.locator('#judge-label').textContent(), 'Judge: Claude Haiku reads and looks (new detector)');
   await t.page.locator('#judge').uncheck();
   await t.page.locator('#judge-budget').fill('2.5');
   await t.page.locator('#save').click();
@@ -229,6 +231,31 @@ run(async browser => {
   t = await open(browser, '/ads#admute', {edit: judging({why_not: 'no ANTHROPIC_API_KEY (environment or keys file)'})});
   await t.page.waitForTimeout(800);
   assert.match(await t.page.locator('#judge-note').textContent(), /^Not asking: no ANTHROPIC_API_KEY/);
+  await t.ctx.close();
+  // Jev reads and Claude Haiku looks: who does what, and each one's count, cost and speed.
+  const reads = {by: 'jev', model: 'jev-1.14.0', why_haiku: null, calls_today: 300, jev_calls_today: 290, jev_usd_today: 0.0071,
+                 ms_p50: 150, ms_p95: 210, jev_failed: 0, jev_error: null};
+  const looks = {by: 'haiku', model: 'claude-haiku-5-5', effort: 'low', calls_today: 112, ms_p50: 1400, ms_p95: 2900};
+  t = await open(browser, '/ads#admute', {edit: judging({reads, looks, pictures_today: 112, skipped_today: 1200})});
+  await t.page.waitForTimeout(800);
+  assert.equal(await t.page.locator('#judge-label').textContent(), 'Judges: Jev reads, Claude Haiku looks (new detector)');
+  assert.equal(await t.page.locator('#judge-note').textContent(),
+    'Jev reads what is said, and Claude Haiku looks at the picture when the detector is unsure; each calls it ad or programme'
+    + ' · Jev: 290 read today, 0.7¢, 0.15 s typical, 0.21 s slow · Claude Haiku: 112 pictures and 10 read, 3.0¢, 1.4 s typical, 2.9 s slow'
+    + ' · $0.04 of $1.00 today · 1,200 not needed (the detector was already sure).');
+  await t.ctx.close();
+  // A read Jev failed went to Haiku, and the page says so.
+  t = await open(browser, '/ads#admute', {edit: judging({reads: {...reads, jev_failed: 2, jev_error: 'TimeoutError: timed out'}, looks, pictures_today: 112})});
+  await t.page.waitForTimeout(800);
+  assert.match(await t.page.locator('#judge-note').textContent(), / · Jev failed 2 \(Haiku read those\): TimeoutError: timed out\.$/);
+  await t.ctx.close();
+  // Jev cannot read (no key, or resting after failures): Haiku does both, and the page says why.
+  t = await open(browser, '/ads#admute', {edit: judging({looks, pictures_today: 112,
+    reads: {...reads, by: 'haiku', model: 'claude-haiku-5-5', why_haiku: 'no TYPESAFE_API_KEY (environment or keys file)', jev_calls_today: 0, jev_usd_today: 0, ms_p50: 1300, ms_p95: 2600}})});
+  await t.page.waitForTimeout(800);
+  assert.equal(await t.page.locator('#judge-label').textContent(), 'Judge: Claude Haiku reads and looks (new detector)');
+  assert.match(await t.page.locator('#judge-note').textContent(),
+    /^Claude Haiku reads what is said, and looks at the picture when the detector is unsure, and calls it ad or programme\. Jev is not reading: no TYPESAFE_API_KEY \(environment or keys file\) · Claude Haiku: 112 pictures and 300 read, 3\.7¢, 1\.4 s typical, 2\.9 s slow · \$0\.04 of \$1\.00 today\.$/);
   await t.ctx.close();
   t = await open(browser, '/ads#admute', {edit: judging({calls_today: 600, pictures_today: 188})});
   await t.page.waitForTimeout(800);

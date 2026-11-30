@@ -119,6 +119,27 @@ class PoolLeaseTests(unittest.TestCase):
         with self.assertRaisesRegex(MasterStreamError, "generation changed"):
             lease.check()
 
+    def test_a_tuner_whose_input_died_says_why(self):
+        """TV Thing clears a tuner whose antenna input died; the lease names TV Thing's reason."""
+        self.responses = [self.tuned(), self.lock()]
+        lease = self.client.acquire(TARGET)
+        dead = self.tuner()
+        dead["selection"] = None
+        dead["stream"].update(id=None, state="failed", active=False, ready=False,
+                              error="Could not retrieve signal for NHK-WLD (RF 21): the antenna got no lock in 3 s")
+        self.responses = [self.listing(dead)]
+        with self.assertRaises(MasterStreamError) as caught:
+            lease.check()
+        self.assertEqual(str(caught.exception),
+                         "Could not retrieve signal for NHK-WLD (RF 21): the antenna got no lock in 3 s")
+        # A TV Thing that keeps no reason still says what it saw.
+        self.responses = [self.tuned(), self.lock()]
+        lease = self.client.acquire(TARGET)
+        dead["stream"].update(state="idle", error=None)
+        self.responses = [self.listing(dead)]
+        with self.assertRaisesRegex(MasterStreamError, r"dropped the channel \(its stream is idle\)"):
+            lease.check()
+
     def test_the_peer_not_answering_is_ridden_out(self):
         self.responses = [self.tuned(PEER), self.lock(), self.listing(self.tuner(PEER))]
         lease = self.client.acquire(TARGET)

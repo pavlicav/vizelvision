@@ -208,8 +208,10 @@ class TvRoku:
 
     def player(self):
         """What TV Thing last read from the Roku (it asks every few seconds), for the on-air
-        watch: {'playing': bool, 'reason'}. None when it cannot say: a navigation running, the
-        Roku moved by hand, nothing verified, or no fresh reading. Never asks the Roku itself."""
+        watch: {'playing': bool, 'reason', 'state': its player's ('play', 'pause', ...), 'app':
+        the app open (its name), 'key_age': seconds since TV Thing last pressed a key on it, or
+        None}. None when it cannot say: a navigation running, the Roku moved by hand, nothing
+        verified, or no fresh reading. Never asks the Roku itself."""
         try:
             lane, _lock = self.lane()
         except MasterStreamError:
@@ -222,11 +224,23 @@ class TvRoku:
                 or player.get("error") or not data or type(age) not in (int, float) or age > PLAYER_MAX_AGE):
             return None
         app, media = data.get("app") or {}, data.get("media_player") or {}
+        key_age = roku.get("key_age_seconds")
+        seen = {"state": media.get("state"), "app": app.get("name"),
+                "key_age": key_age if type(key_age) in (int, float) else None}
         if app.get("id") != want:
-            return {"playing": False, "reason": f"the Roku is in {app.get('name') or 'its home screen'}"}
+            return {"playing": False, "reason": f"the Roku is in {app.get('name') or 'its home screen'}", **seen}
         if media.get("state") != "play" or media.get("error") == "true":
-            return {"playing": False, "reason": f"its player is {media.get('state') or 'stopped'}"}
-        return {"playing": True, "reason": None}
+            return {"playing": False, "reason": f"its player is {media.get('state') or 'stopped'}", **seen}
+        return {"playing": True, "reason": None, **seen}
+
+    def nudge(self, key):
+        """The keep-awake: key pressed on the verified selection, which stays verified (TV
+        Thing's roku/nudge: Down while it plays, Select while it is paused), under our lock.
+        TV Thing's answer: {"pressed", "reason", "player": its state after the key}."""
+        body = {"key": key}
+        if self.hold.token:
+            body["token"] = self.hold.token
+        return self.control.request("roku/nudge", body)
 
     def snapshot(self):
         """The last verified selection, in the shape the control room shows."""

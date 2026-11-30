@@ -142,6 +142,29 @@ class AfterTheGameTests(unittest.TestCase):
         self.wait(lambda: self.station.aired == ['Game 1', 'Game 2'])
         self.assertEqual(self.queue.get(back.id).gate_detail, 'The game already under way airs instead')
 
+    def test_a_game_under_way_follows_a_take_by_hand_that_replaced_the_game_its_returns_wait_for(self):
+        # 2026-11-27: Maple Leafs–Bruins (its returns NHK and OFF AIR waiting for its final) was
+        # replaced by hand with Nebraska–Iowa at 14:26. At Iowa's final (15:21) the Red Wings,
+        # under way since 15:00 and prepared, stayed behind the returns on the test card.
+        iowa = {'league': 'ncaaf', 'game_pk': 2, 'game_date': '2026-09-30', 'title': 'Nebraska at Iowa'}
+        iowa_status = {'finished': False, 'status': 'In Progress'}
+        self.queue.game_status = lambda pk, *_: dict(self.station.game if pk == 1 else iowa_status)
+        self.schedule('Game 1', MLB, 'game', run_in=.05)
+        back = self.schedule('News', NBC, 'backup', run_in=.05, skip_in=30, game=True, ref='g1:news')
+        self.schedule('Game 2', ESPN, 'game', run_in=.15)
+        self.queue.resume()
+        self.wait(lambda: self.station.aired == ['Game 1'])
+        self.queue.add_target(TBS, 'now', hold_end={'game': iowa})
+        self.wait(lambda: self.station.aired == ['Game 1', 'TBS'] and self.queue.status()['hold'])
+        time.sleep(.3)  # Game 2 has started; the take holds master until Iowa's final.
+        self.assertEqual(self.station.aired, ['Game 1', 'TBS'])
+        iowa_status['finished'] = True  # Game 1 plays on, off air.
+        self.wait(lambda: self.station.aired == ['Game 1', 'TBS', 'Game 2'])
+        passed = self.queue.get(back.id)
+        self.assertEqual((passed.status, passed.gate_status), ('skipped', 'passed'))
+        self.assertIn('Phillies at Braves is no longer on air · passed over at', passed.gate_detail)
+        self.assertIn('for Game 2', passed.gate_detail)
+
     def test_the_schedule_follows_when_nothing_else_waits(self):
         self.schedule('Game', MLB, 'game', run_in=.05)
         self.schedule('News', NBC, 'backup', run_in=.05, skip_in=30, game=True, ref='g:news')

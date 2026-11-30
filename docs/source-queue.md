@@ -211,6 +211,46 @@ Up next shows the copy with *Its feed dropped (the error); going back on*, and t
 `Feed failed on air (the error)`. The rules are in `SourceQueue._recover_step` and
 `_reair`, and are tested in `tests/test_feed_recovery.py`.
 
+### A master that starts over (November 26)
+
+On 2026-11-26 at 21:04, `systemctl --user restart vizelvision-master` (to pick up the
+`/dev/nvidia-uvm` drop-in) came back within seconds, on fallback. Chiefs at Bills (NBC on
+YouTube TV) was still the queue's entry on air, `succeeded` / `taken`. A new worker has no
+inputs and no `last_input_failure`, so nothing named the game as failed and nothing took it
+again. The station showed the test card for 4m47s, until it was moved to the head of Up
+next by hand.
+
+- **The worker's `output_id`** is new with every output it builds: at start, and when a
+  failure rebuilds its output in the same process (both drop every input). It is in master
+  status.
+- **Master control watches it** (`SourceCoordinator._observe`, on every status read; the queue
+  reads every couple of seconds). Only reads in `live` or `fallback` count, so the stopping
+  worker's last `stopped` read and the `starting` / `reconnecting` ones in between do not erase
+  what was on air. When the output changes with an input on air (or in master's own stall
+  recovery), that input is lost, and `input_failure()` reports it like a failed feed:
+  `error: "The master worker started over"`, `was_on_air: true`, until master fails one of its
+  own later.
+- **Feed recovery takes it from there**, under its usual rules. A scheduled programme goes back on as
+  itself at the head of Up next, ahead of a backup waiting on the game's final. A held take
+  goes back on through its hold, at once, without waiting out 20 s of test card. The Roku
+  still plays the channel, so it reattaches without navigating, in seconds. Not after the
+  last 60 s of a slot, nor once the game is final, and within the usual budget.
+- **Nothing manual is undone.** A paused queue leaves the test card to the operator. After an
+  operator's fallback, or OFF AIR, nothing is on air when the worker starts over, so
+  nothing is lost. A worker without `output_id` (before this change) is never read as
+  restarted. The first restart onto one that has it counts.
+- **Not covered:** the web app restarting at the same time (a reboot, or
+  `vizelvision-stack.target`): it starts with no memory of master's last read.
+
+Log: `The master worker started over (output …, was …) with {…} on air: reported lost for feed
+recovery`, then the usual `Feed failed on air (The master worker started over)` (or `Held
+take left master (…)`) and `Feed recovery` lines. Tests: `tests/test_master_restart.py`.
+
+**Queue what's on now** (`POST /v1/programming/take-current`) puts the schedule's current
+programme at the head of Up next (`take_current(first=True)`). Before, it went in by release
+time, behind the head entry. That night the head entry was the game's OFF AIR backup,
+waiting for the final, so the game waited behind its own backup.
+
 ### Video left behind its audio, and back to YouTube TV (October 4, noon)
 
 At 12:10:53 the YouTube TV feed's video came out over a second behind the clock while its
@@ -319,6 +359,35 @@ Log: `The Roku stopped playing (its player is close) on air: …`, then the usua
 `Held take left master` / `Feed failed on air` and `Feed recovery` lines. Tests:
 `tests/test_feed_recovery.py` (`RokuWatchTests`), `tests/test_source_coordinator.py`
 (`TvRokuTests`).
+
+### "Are you still watching?" (November 15)
+
+YouTube TV asks after about four hours without a key on the remote and, unanswered, quits
+to the Roku's home screen. On 2026-11-15 that took FOX off air at 13:26 and again at 17:28,
+each time four hours after the last navigation. Each time the watch caught the home screen
+and feed recovery tuned FOX again, about a minute off air. A recovery that reattaches
+without navigating presses no key, so it does not reset the four hours.
+
+The same watch now keeps YouTube TV awake (`SourceQueue._keep_awake`), through TV Thing's
+`roku/nudge`, which leaves the selection verified (a remote key would make it Manual Roku
+and switch the watch off):
+
+- **Down in a covered break.** Once TV Thing's last key on the Roku is 3 h old
+  (`key_age_seconds` in its status: its last key, else its last navigation), Down is pressed
+  in the next break My ads covers (`my_ads.state` `ad`, `promo` or `card`). The programme
+  then shows only in the corner window, where the player's info overlay comes and goes in
+  a few seconds. Down never pauses, seeks or leaves the player. With no covered break by
+  3 h 45 min it is pressed anyway. A refused press is tried again 5 minutes later.
+- **Select on a pause.** A YouTube TV player on air that reads `pause` (the prompt pauses it)
+  gets one Select, which answers the prompt. If the Roku quits all the same, the watch
+  fails it like a feed, as before.
+- Only the YouTube TV app (`KEEP_AWAKE_APPS`); other apps and unknown ages are left alone.
+
+Log: `Keep-awake: pressed Down on the Roku on air (no key for 3.0 h; in a break My ads
+covers); its player is now play`, or `… not pressed … : <reason>`. Proof that Down resets
+YouTube TV's timer: no `Select` line and no `Roku Dynamic Menu` failure four hours after a
+navigation. Tests: `tests/test_feed_recovery.py` (`KeepAwakeTests`),
+`tests/test_source_coordinator.py` (`TvRokuTests`); TV Thing's `tests/test_roku_lane.py`.
 
 ## YouTube TV or the antenna (October 3)
 

@@ -2681,7 +2681,8 @@ CUES = {'time-temp': (10.0, time_temp), 'watching': (10.0, watching), 'only-on':
         'robot': (10.0, beside('robot')), 'lds': (10.0, beside('lds')), 'shaadi': (10.0, beside('shaadi')),
         'cat-leaf-pile': (10.0, beside('cat-leaf-pile')), 'guest-of-honor': (10.0, beside('guest-of-honor')),
         'hand-turkey': (10.0, beside('hand-turkey')),
-        'thanksgiving-annotated': (10.0, beside('thanksgiving-annotated'))}
+        'thanksgiving-annotated': (10.0, beside('thanksgiving-annotated')), 'mnfl': (10.0, beside('mnfl')),
+        'pride': (10.0, beside('pride')), 'pride-inc': (10.0, beside('pride-inc'))}
 
 
 def render(promo_id, voiced=True):

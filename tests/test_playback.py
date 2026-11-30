@@ -158,6 +158,45 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(result['segments'][0]['end']) - now, timedelta(minutes=30))
         self.assertTrue(result['paused'])
 
+    def test_a_held_game_gone_final_is_on_now_until_its_final_score_has_had_its_time(self):
+        # 2026-11-27 15:17: Nebraska–Iowa went final and left the projection, three minutes
+        # before it left air; the sports break said "That was the Red Wings and the Blue Jackets".
+        import time
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        queue = SourceQueue(Path(tmp.name) / 'queue.json', lambda item: {}, lambda *_: {}, start_worker=False,
+                            final_buffer_seconds=180)
+        self.addCleanup(queue.close)
+        programming = Programming(Path(tmp.name) / 'programming.json', queue, start_worker=False)
+        iowa = {'league': 'ncaaf', 'game_pk': 401858536, 'game_date': '2026-11-27', 'title': 'Nebraska Cornhuskers at Iowa Hawkeyes'}
+        wings = {'league': 'nhl', 'game_pk': 401892802, 'game_date': '2026-11-27', 'title': 'Detroit Red Wings at Columbus Blue Jackets'}
+        wlns = {'source_id': 'tv-thing-digital', 'channel_id': 'lansing/wlns_tv_6_1'}
+        nhl = {'source_id': 'nhl', 'channel_id': '401892802', 'date': '2026-11-27'}
+        now = datetime.now(timezone.utc)
+        started = (now - 20 * M).isoformat()
+        queue.add_scheduled({'key': f'{started}|game|wings|nhl', 'run_at': started, 'target': nhl,
+                             'title': wings['title'], 'kind': 'game', 'game': wings})
+        queue.hold_for({'id': 'in-1', **wlns}, {'game': iowa})
+        finals = {401858536: {'state': 'post', 'finished': True}, 401892802: {'state': 'in', 'period': 1}}
+
+        def project_now():
+            return describe(now, now + 6 * H, queue=queue, programming=programming, on_air={'id': 'in-1', **wlns},
+                            game_info=lambda game: finals[game['game_pk']], length=lambda channel: None,
+                            label=lambda channel: channel)['segments']
+        # Final, not yet seen so by the queue: on for the whole final buffer.
+        segments = project_now()
+        self.assertEqual([s['title'] for s in segments[:2]], [iowa['title'], wings['title']])
+        self.assertEqual(datetime.fromisoformat(segments[0]['end']) - now, timedelta(seconds=180))
+        # Seen final a minute ago: two minutes left.
+        queue._finals['ncaaf:401858536'] = time.monotonic() - 60
+        left = datetime.fromisoformat(project_now()[0]['end']) - now
+        self.assertAlmostEqual(left.total_seconds(), 120, delta=2)
+        # Its time is up, but it is still on air until the queue's next check.
+        queue._finals['ncaaf:401858536'] = time.monotonic() - 600
+        segments = project_now()
+        self.assertEqual(segments[0]['title'], iowa['title'])
+        self.assertEqual(datetime.fromisoformat(segments[0]['end']) - now, timedelta(seconds=30))
+
 
 
 class SpokenTests(unittest.TestCase):

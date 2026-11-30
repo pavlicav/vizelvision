@@ -505,6 +505,28 @@
       }
     ]
   },
+  "mnfl": {
+    "host": "Luna, the MNBA's narrator, very supportive; Thalia, the sideline reporter",
+    "model": "aura-2-luna-en",
+    "lines": [
+      {
+        "id": "promo-mnfl-1",
+        "at": 0.35,
+        "text": "The MNFL. It's like the NFL... but for men."
+      },
+      {
+        "id": "promo-mnfl-2",
+        "at": 4.55,
+        "model": "aura-2-thalia-en",
+        "text": "Great game! Who are you wearing?"
+      },
+      {
+        "id": "promo-mnfl-3",
+        "at": 6.5,
+        "text": "Vizzle Vision: everyone watches men's sports."
+      }
+    ]
+  },
   "non-denom": {
     "host": "Apollo, Pastor Brayden",
     "model": "aura-2-apollo-en",
@@ -777,6 +799,54 @@
         "at": 6.35,
         "model": "aura-2-theia-en",
         "text": "Thanksgiving. Now with footnotes."
+      }
+    ]
+  },
+  "pride": {
+    "host": "Draco, the engineer; Thalia, the station",
+    "model": "aura-2-draco-en",
+    "lines": [
+      {
+        "id": "promo-pride-1",
+        "at": 0.3,
+        "text": "Please stand by."
+      },
+      {
+        "id": "promo-pride-2",
+        "at": 4.0,
+        "text": "Do not adjust your set."
+      },
+      {
+        "id": "promo-pride-3",
+        "at": 5.7,
+        "text": "It's meant to look like this."
+      },
+      {
+        "id": "promo-pride-4",
+        "at": 8.0,
+        "model": "aura-2-thalia-en",
+        "text": "Happy Pride."
+      }
+    ]
+  },
+  "pride-inc": {
+    "host": "Zeus, the voice of the Corporation",
+    "model": "aura-2-zeus-en",
+    "lines": [
+      {
+        "id": "promo-pride-inc-1",
+        "at": 0.25,
+        "text": "It's June first, at the Vizzle Vision Corporation."
+      },
+      {
+        "id": "promo-pride-inc-2",
+        "at": 3.45,
+        "text": "Rainbows are up... six hundred percent!"
+      },
+      {
+        "id": "promo-pride-inc-3",
+        "at": 6.45,
+        "text": "Corporate Pride. It's good, actually."
       }
     ]
   }

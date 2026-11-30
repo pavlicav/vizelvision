@@ -431,6 +431,17 @@ class PoolLease(Lease):
         if isinstance(lane, dict) and isinstance(lane.get("stream"), dict) and "generation" not in lane["stream"]:
             # /api/v1/tuners names a stream's generation its id.
             lane = {**lane, "stream": {**lane["stream"], "generation": lane["stream"].get("id")}}
+        if isinstance(lane, dict) and lane.get("selection") is None and isinstance(lane.get("stream"), dict):
+            # TV Thing clears a tuner whose input died (no lock on the antenna, say). Its own
+            # reason reads plainly ("Could not retrieve signal for NHK-WLD (RF 21): the antenna
+            # got no lock in 3 s"), so it is the error as it stands; not "invalid lane metadata".
+            stream = lane["stream"]
+            error = stream.get("error")
+            why = error.get("message") if isinstance(error, dict) else error
+            if isinstance(why, str) and why:
+                raise MasterStreamError(why)
+            raise MasterStreamError(f"TV-Thing's tuner {self.tuner} dropped the channel "
+                                    f"(its stream is {stream.get('state') or 'gone'})")
         return super()._verify(lane)
 
     def _confirmed(self, tuner):
