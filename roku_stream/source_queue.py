@@ -701,8 +701,10 @@ class SourceQueue(PlayoutQueue):
             return self.status()
 
     def hold_for(self, target, end):
-        """A manual take owns master until end: {'until': ISO, 'program'?} or {'game': {...}}.
-        The queue stays paused until then, and on_hold_end queues what follows.
+        """A manual take owns master until end: {'until': ISO, 'program'?} or {'game': {...}},
+        or {'end': True}: a library file until it leaves master by itself (its end, then the
+        station ID or the next file). The queue stays paused until then, and on_hold_end
+        queues what follows.
         end None keeps the take on air with the queue paused, as before."""
         with self._condition:
             self._free = False  # Something new is on air.
@@ -718,7 +720,8 @@ class SourceQueue(PlayoutQueue):
                              'started_at': now.isoformat(),
                              'until': end.get('until'), 'game': copy.deepcopy(end.get('game')),
                              'program': copy.deepcopy(end.get('program')), 'detail': None,
-                             'limit': (now + HOLD_LIMIT).isoformat() if end.get('game') else None}
+                             'end': bool(end.get('end')), 'seen': False,
+                             'limit': (now + HOLD_LIMIT).isoformat() if end.get('game') or end.get('end') else None}
                 self.paused, self.pause_reason = True, HOLD_REASON
                 self._hold_checked = 0.0
             self._save_locked()
@@ -1216,6 +1219,18 @@ class SourceQueue(PlayoutQueue):
             if not hold.get('ending'):
                 self._cut_hold_locked(hold)
             failed = bool(failure) and (failure.get('target') or {}).get('id') == hold.get('input_id')
+            library = hold.get('end') or (hold.get('target') or {}).get('source_id') == LIBRARY_SOURCE_ID
+            if library and not hold.get('ending') and not failed and on_air is not UNKNOWN:
+                # A file held to its end (or to a time): seen on master, then gone (it ended,
+                # and the station ID or the next file followed). Not a lost take: a file that
+                # ended is not put back on from its start.
+                here = bool(on_air) and on_air.get('id') == hold.get('input_id')
+                if here and not hold.get('seen'):
+                    hold['seen'] = True
+                    self._save_locked()
+                elif not here and hold.get('seen'):
+                    hold['ending'] = True
+                    logging.getLogger(__name__).info('Held file left master: %s', json.dumps(hold['target']))
             ends = hold.get('ending') or any(hold.get(k) and now >= parse_time(hold[k]) for k in ('until', 'limit'))
             if not ends and self._hold_lost_locked(hold, on_air, failed):
                 hold['ending'] = hold['lost'] = ends = True
@@ -1292,7 +1307,7 @@ class SourceQueue(PlayoutQueue):
                 return
         # Its own end time: a show that outranks it cuts the take put back on as it did this one.
         own = {**hold, 'until': hold['cut']['until']} if hold.get('cut') else hold
-        end = {k: copy.deepcopy(own[k]) for k in ('until', 'program', 'game') if own.get(k)} or None
+        end = {k: copy.deepcopy(own[k]) for k in ('until', 'program', 'game', 'end') if own.get(k)} or None
         try:
             item = self.add_target(target, 'now', hold_end=end)
         except ConfigError as exc:

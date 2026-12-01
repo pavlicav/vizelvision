@@ -6,7 +6,38 @@ extra roots. Files play through the same worker and master path as live sources.
 
 ## Browse
 
-Open **Media Library** in the source list. Files are grouped by folder. TV-Thing
+Since November 30 (`static/ui/library.js`) the library is a browser. Its **collections** (the
+roots: TV Recordings, Jellyfin TV, Cab Rides) are tabs, with **All**. Each collection's shows,
+programmes and folders are **tiles**, each with a still from one of its files and its count
+(*Seinfeld · Jellyfin TV · 9 seasons · 174 episodes · 66 h*). The tile with something on master
+says **On air**; one with a file cued says **Cued**. Pressing a tile opens it below the tiles
+(remembered in this browser, one per collection):
+
+- a show has its **seasons as tabs** (*S6 · 24*, the season on air marked, and **All**), then
+  its episodes in order. Each row has a still a third of the way in, the episode code and name
+  read from the file name (`Seinfeld.S06E14.The.Understudy.DVDRip.x264-DiGG.mkv` is **6×14 The
+  Understudy**, a double episode is **7×21–22**), its length, size, and its ad breaks on a
+  little bar;
+- a programme TV-Thing recorded (*Jeopardy!*) lists its recordings newest first, by day,
+  channel and time;
+- a folder (a cab ride region) lists its files by name.
+
+Every row has **▶ Play now**, **+ Add to queue** and **⋯** (part of the file, schedule for
+later), and a show's episode has **+ Ads**, which opens its ad-break strip as before. An open
+group has **🎲 Surprise me** (a random file from the season shown, into the Play now dialog)
+and **+ Add N to queue** (the season or group in order; recordings oldest first). Search
+( / ) lists every file it matches, by group, the first 150.
+
+Episode names come from `library.describe_episode`; items carry them as `episode: {series,
+season, number, last, name}` and labels (Up next, the tally) use them. A file name without
+`SxxEyy` keeps its title.
+
+Stills come from `GET /v1/sources/library/frame?id=<item id>&t=<seconds>&w=<160|320|480|640>`
+(`library.Frames`): one ffmpeg seek per still, two at a time at nice 15, kept in
+`state/library-frames/` while the file is unchanged (the oldest go past 30,000). Rows load
+theirs only as they come near the screen.
+
+Before November 30: open **Media Library** in the source list. Files are grouped by folder. TV-Thing
 recordings are listed newest first, with their title, channel, air time and
 duplicate marker (`(2)`, `(full)`). Other folders are listed in episode/name order.
 Search matches titles, folders, channels and file names.
@@ -47,6 +78,58 @@ without one of them are shown with the reason and cannot be played.
   file follows the ID and starts from its first frame.
 
 Up next shows **Then · OFF AIR · test card** after the last file when nothing is scheduled before it ends.
+
+## Part of a file, and seeking on master (November 30)
+
+**Part of a file.** The Play now dialog of a library file (▶ Play now, or ⋯) has **Plays**: a
+**From** and a **To**, each with the file's picture there, on a bar the length of the file
+with the show's ad breaks marked. Drag either handle (or press on the bar: the nearer handle
+comes), type a time (`12:30`, `1:02:03`), or nudge ±5 s. **Whole file** puts it back. Play now,
+Add to queue and Schedule for later all send the part in the target: `start` and `end`, seconds
+into the file (`library.library_target`: at least 10 s long; an end at the file's own end is
+dropped). The worker cues the file at `start` (after the audio-only lead-in rule) and ends it at
+`end` as if the file stopped there: the station ID, the next file and Up next follow as at a
+file's end. A show's breaks before `start` are passed; those after `end` never come. Up next
+counts only the part's length, and labels say *3:00–15:34 of 22:10*.
+
+**Seeking on master.** While a library file is on master, the Sources page shows the
+**transport** at the top: the file's picture where it is (every 10 s), its position, time left
+and when it ends, and a scrub bar the length of the file. Hovering the bar shows the picture
+under the pointer; let go to move master there. **−5m −30s +30s +5m** step from where it is
+(quick presses gather into one move), **⏮ Top** goes back to the start of the part, and
+**Next** plays the following episode or file (into the Play now dialog) or **+ Queue it**.
+The keys: ←/→ 10 s, Shift 60 s, Page Up/Down 5 minutes, Home the top.
+
+A seek is `POST /v1/master/seek` with `{"seconds": <into the file>}` or `{"by": <seconds>}`. The
+worker makes it on its own loop (`master_worker._seek_step`) with the freeze and thaw an ad
+break uses: the picture holds for a moment while the file moves under it, so master's timeline
+never jumps and the publisher stays the same. Everyone watching sees the jump. A seek lands at
+least 3 s before the end (of the part). A show's break plan starts again from the new place:
+breaks after it are to come, those before it passed. Refused (`{"accepted": false, "reason"}`)
+with no library file on air, and while a show is in one of its ad breaks.
+
+## Until it ends: the schedule waits (November 30)
+
+On 2026-11-30 at 20:00 the Flyers game, due on the Schedule, cut a Jeopardy! recording put on
+with Play now: a recording only filled time. Now the Play now and Add to queue dialog asks a
+recording how long it plays, as it asks a live source (**+ Add to queue** opens it too):
+
+- **It ends** (the default): `until: {"kind": "end"}`. Once on, the file holds master like a
+  game: shows and games due meanwhile wait (a game then joins in progress, through
+  `programming.take_back`), and only a show of higher priority cuts in.
+- **A time**: until then, or when it ends, if sooner.
+- **The schedule's next show or game**: no `until`, as before: it fills time and whatever is
+  scheduled next cuts in at its start.
+
+A file already on air can be held the same way: Up next's **Set end time** offers **When the
+file ends** for a library file. Schedule for later sends the same choice.
+
+The queue (`source_queue.hold_for`, `_hold_step`) keeps `end: true` on the hold and lets go once
+the file has been seen on master and then is not (it ended, and the station ID or the next file
+followed). That rule covers any hold on a library file, a time included: a file that ends early
+is not taken for a dropped feed and put back on from its start. A hold until its end has the
+12-hour limit a game has. The projection (`playback.py`) draws a held file, on air or queued, as
+holding: the shows behind it wait.
 
 ## Queue
 
@@ -211,8 +294,14 @@ Both the web app and the worker read the same `library` block. Restart
   Items of a root with ad breaks carry `ad_breaks: {state (not_scanned | waiting | scanning | ok |
   none | failed), at: [seconds], slugs, reason, scanned}`. On air, `break_plan` says how its
   breaks are going (`count`, `aired`, `skipped`, `state`, `next_at`, `left_seconds`).
+- A library target may carry `start` and `end` (seconds into the file): part of it.
+- `until: {"kind": "end"}` on `POST /v1/queue` (or `POST /v1/master/hold`) holds master while a
+  library file plays to its end; refused for a live source.
+- `POST /v1/master/seek` with `{"seconds": n}` or `{"by": n}`: move the library file on air.
+- `GET /v1/sources/library/frame?id=<item id>&t=<seconds>&w=<160|320|480|640>`: a JPEG still.
 - `GET /v1/master`: an on-air or prepared file has `media: {position_seconds,
-  duration_seconds}`. A prepared file cued behind the on-air one has `after_input_id`.
+  duration_seconds}`; playing a part, `duration_seconds` is its end, and `file_seconds`,
+  `start_seconds` and `end_seconds` say the rest. A prepared file cued behind the on-air one has `after_input_id`.
   `last_completed` records the last file that ended, plus `next_input_id` when
   master cut directly to the next file.
 
@@ -226,8 +315,17 @@ Both the web app and the worker read the same `library` block. Restart
   second file cuts in automatically at ~0.4 s on the same publisher, and the last
   file ends on fallback. `--real` also plays 20 s of an actual recording. A 720p run
   on the Jeopardy recording played at a steady 30 fps.
-- `tests/browser_ui_sources.cjs /path/to/playwright`: a recording's Add to queue body, add-all in
-  order, search, and phone width. Up next's OFF AIR row after the last file is drawn by
+- `tests/browser_ui_sources.cjs /path/to/playwright`: the collections, tiles and seasons, a
+  recording's Add to queue body, add-all in order (oldest first), the From and To of a part,
+  the transport (steps gathered into one seek, a seek where the bar is let go, the next
+  episode), search, and phone width.
+- `tests/test_library_part.py`: part targets and their checks, the projection's length,
+  episode names, the worker's seek (freeze then thaw, `by`, the end margin, the latest wins,
+  refused in a break, a show's break plan again from the new place) and stills.
+- `tests/library_part_integration.py`: real GStreamer worker and isolated MediaMTX (x264, no low
+  rendition: the default low one publishes to production's MediaMTX). A part 10–20 s cues at
+  10 s and completes after 10.1 s; a whole file seeks to 30 s and back by 20 s to 12 s, plays
+  on, timestamps never backwards, the same publisher throughout. Up next's OFF AIR row after the last file is drawn by
   `static/ui/queue.js`.
 
 - `tests/test_library_breaks.py`: picking breaks, scanning only when asked and keeping the
@@ -237,5 +335,5 @@ Both the web app and the worker read the same `library` block. Restart
   played the English one, held a black frame and played on with no gap over 113 ms; on
   S31E01 it skipped the slug's remaining black.
 
-Not covered yet: previewing a file in the browser before playing it, starting partway
-through a file, audio-only files, and adding library files to Schedule shows.
+Not covered yet: previewing a file in the browser before playing it (the stills stand in),
+audio-only files, and adding library files to Schedule shows.

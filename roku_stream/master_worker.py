@@ -124,6 +124,9 @@ class MasterWorker:
         # 'body', 'operation_id'}, its operation still pending), made at running time 'at'.
         self.ident_land = None
         self.take_land = None
+        # The operator's seek in the library file on air ({'key', 'seconds' or 'by'}), made by
+        # the main loop (_seek_step): the latest asked for wins.
+        self.seek_request = None
         # A continuity announcement version of the ID, for its next airing only.
         self.ident_override = None
         self.ident_retry_at = 0.
@@ -266,6 +269,25 @@ class MasterWorker:
             if not key or not (self.inputs.get(key) or {}).get('tap'):
                 return {"accepted": False, "reason": "Nothing analysed is on air"}
             return {"accepted": self.admute.override(key, body['action'])}
+        if action == "seek":
+            # Immediate: the operator moves the library file on air (the scrub bar on the
+            # Sources page). The main loop makes it (_seek_step).
+            if set(body) - {'seconds', 'by'} or len(body) != 1:
+                raise ConfigError('Seek takes seconds (into the file) or by (from where it is)')
+            (kind, value), = body.items()
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or abs(value) > 48 * 3600 \
+                    or (kind == 'seconds' and value < 0):
+                raise ConfigError(f'{kind} must be a number of seconds')
+            key = self.active
+            entry = self.inputs.get(key) if key else None
+            if not entry or key == self.ident_key or not isinstance(entry['lease'], FileLease):
+                return {"accepted": False, "reason": "No library file is on air"}
+            plan = entry.get('breaks')
+            if plan and plan['state'] == 'held':
+                return {"accepted": False, "reason": "The show is in an ad break: seek when it is back"}
+            with self.lock:
+                self.seek_request = {'key': key, kind: float(value)}
+            return {"accepted": True}
         if action not in ("prepare", "take", "fallback", "cancel"):
             raise ConfigError("Unknown master command")
         if action == "prepare":
@@ -643,6 +665,7 @@ class MasterWorker:
                 logging.getLogger(__name__).info("Station ID started from the test card")
         self._landings()
         self._hold_ident()
+        self._seek_step()
         self._programme_breaks()
         self._keep_ident()
         self._admute_tick()
@@ -891,6 +914,58 @@ class MasterWorker:
                 return skip('none of My ads or station promos may play now')
             decoder.stop_at(point['at'])
             plan['state'] = 'armed'
+
+    SEEK_END_MARGIN = 3   # a seek lands at least this long before the file's (or part's) end
+
+    def _seek_step(self):
+        """The seek asked for (submit 'seek'): hold the picture, move the file, play on. The
+        same freeze and thaw an ad break uses, so master's timeline never jumps; a few held
+        frames cover the seek. A show's break plan starts again from the new place: the
+        breaks after it to come, those before it passed."""
+        with self.lock:
+            request, self.seek_request = self.seek_request, None
+        if not request or request['key'] != self.active:
+            return
+        log, key = logging.getLogger(__name__), request['key']
+        entry = self.inputs.get(key)
+        decoder = entry['decoder'] if entry else None
+        if not decoder or not hasattr(decoder, 'thaw') or not getattr(decoder, 'started', False) \
+                or getattr(decoder, 'frozen', False):
+            log.warning('Seek not made: the file is not playing')
+            return
+        plan = entry.get('breaks')
+        if plan and plan['state'] == 'held':
+            log.warning('Seek not made: the show is in an ad break')
+            return
+        following = self._armed_next(key)
+        if following and getattr(following['decoder'], 'started', False):
+            log.warning('Seek not made: the next file has started')
+            return
+        media = decoder.progress()
+        position, end = media.get('position_seconds'), media.get('duration_seconds')
+        seconds = request.get('seconds')
+        if seconds is None:
+            if position is None:
+                log.warning('Seek not made: where the file is is unknown')
+                return
+            seconds = position + request['by']
+        if end:
+            seconds = min(seconds, end - self.SEEK_END_MARGIN)
+        seconds = max(0., seconds)
+        if plan:
+            if plan['state'] in ('primed', 'armed'):
+                decoder.stop_at(None)
+                breaks = self._ad_break()
+                if breaks is not None:
+                    breaks.fill_unprime()
+            plan.update(state='play', index=next((i for i, p in enumerate(plan['points']) if p['at'] > seconds + 1),
+                                                 len(plan['points'])))
+        if not decoder.freeze():
+            log.warning('Seek not made: the file could not hold its picture')
+            return
+        decoder.thaw(seconds)
+        log.info('Seek: %s from %s s to %.1f s', key, position, seconds)
+        self._publish(on_air=self._public(key))
 
     def _land(self, key):
         """Where a cut away from on-air input key should be made (running time) so that no ad of
@@ -1313,8 +1388,12 @@ class MasterWorker:
                     raise MasterStreamError(self.status().get("error") or "Input preparation failed")
                 if entry["url"] and entry["decoder"] is None:
                     factory = self.file_decoder_factory if is_file else self.decoder_factory
+                    part = ({k + '_seconds': lease.target[k] for k in ('start', 'end') if lease.target.get(k)}
+                            if is_file else {})   # part of a file (library.py): only when asked
                     if is_file and getattr(lease, 'audio_tracks', 1) > 1:
-                        entry["decoder"] = factory(self.output, slot, entry["url"], select_audio=True)
+                        entry["decoder"] = factory(self.output, slot, entry["url"], select_audio=True, **part)
+                    elif is_file and part:
+                        entry["decoder"] = factory(self.output, slot, entry["url"], **part)
                     elif not is_file and lane_enabled(self.admute_conf, lane):
                         # Ad mute analyses this input; the programme plays the lookahead behind.
                         entry["tap"] = self.admute.open_input(key, {

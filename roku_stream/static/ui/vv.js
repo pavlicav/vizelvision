@@ -154,6 +154,43 @@ window.VV = (() => {
     });
   }
 
+  /* Stills from library files ----------------------------------------------------------------- */
+  // A file's picture at a whole second (library.Frames: ffmpeg on the web app, kept on disk),
+  // fetched with the API key, so as blob URLs, and kept for the page's life (the oldest go past
+  // 700). A failed one is asked for again after half a minute, not at once.
+  const stills = new Map();
+  function still(id, seconds, width = 320) {
+    const t = Math.max(0, Math.floor(seconds || 0)), k = width + '/' + t + '/' + id;
+    if (!stills.has(k)) {
+      const p = api('v1/sources/library/frame?' + new URLSearchParams({id, t: String(t), w: String(width)}), undefined, {raw: true, timeout: 45000})
+        .then(r => r.ok ? r.blob() : null).then(b => b && URL.createObjectURL(b)).catch(() => null);
+      stills.set(k, p);
+      p.then(url => { if (!url) setTimeout(() => { if (stills.get(k) === p) stills.delete(k); }, 30000); });
+      if (stills.size > 700) {
+        const [old, q] = stills.entries().next().value;
+        stills.delete(old); q.then(u => u && setTimeout(() => URL.revokeObjectURL(u), 60000));
+      }
+    }
+    return stills.get(k);
+  }
+  // Show a still in an <img>: the latest asked for wins; lazy waits until it is near the screen.
+  const near = 'IntersectionObserver' in window ? new IntersectionObserver(entries => {
+    for (const e of entries) if (e.isIntersecting) { near.unobserve(e.target); e.target._still?.(); }
+  }, {rootMargin: '400px'}) : null;
+  function stillInto(img, id, seconds, width = 320, {lazy = false} = {}) {
+    const want = width + '/' + Math.floor(seconds || 0) + '/' + id;
+    if (img.dataset.want === want) return;
+    img.dataset.want = want;
+    const load = () => still(id, seconds, width).then(url => {
+      if (img.dataset.want !== want) return;
+      if (url) img.src = url; else img.removeAttribute('src');
+      img.classList.toggle('none', !url);
+    });
+    if (lazy && near) { img._still = load; near.observe(img); } else load();
+  }
+  // Where a library file is worth a thumbnail: a third of the way in, past titles, not past ten minutes.
+  const posterAt = item => Math.round(Math.min(600, Math.max(20, (item?.duration || 120) * .3)));
+
   /* Shared polling ---------------------------------------------------------------------- */
   const watchers = new Map();
   function watcher(path) {
@@ -245,8 +282,21 @@ window.VV = (() => {
   const ROKU = ['youtube-tv', 'mlb', 'sunday-ticket', 'thursday-night-football', 'nhl', 'nwsl'];
   const same = (a, b) => !!a && !!b && ['source_id', 'channel_id', 'date'].every(k => (a[k] ?? null) === (b[k] ?? null));
   function libraryItem(id) { return known.programs.get('library')?.items?.find(i => i.id === id); }
+  // A show's episode (library.describe_episode): "Seinfeld · 9×04 The Blood".
+  function episodeCode(e) { return e.season + '×' + String(e.number).padStart(2, '0') + (e.last ? '–' + String(e.last).padStart(2, '0') : ''); }
   function mediaName(item) {
+    const e = item.episode;
+    if (e) return [e.series, [episodeCode(e), e.name].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
     return item.title + (item.channel ? ' · ' + item.channel : '') + (item.aired ? ' · ' + fmt.day(item.aired) : '') + (item.variant ? ' (' + item.variant + ')' : '');
+  }
+  // Part of a library file a target plays (library.py: start, end): "3:00–15:34 of 22:10", or ''.
+  function partText(target, whole) {
+    if (!target || (!target.start && target.end == null)) return '';
+    return fmt.dur(target.start || 0) + '–' + (target.end != null ? fmt.dur(target.end) : 'end') + (whole ? ' of ' + fmt.dur(whole) : '');
+  }
+  function partLength(target, whole) {
+    if (!Number.isFinite(whole)) return null;
+    return Math.max(0, Math.min(whole, target?.end ?? whole) - (target?.start || 0));
   }
   function label(target) {
     if (!target || target.source_id === 'off-air') return 'OFF AIR · test card';
@@ -254,7 +304,8 @@ window.VV = (() => {
     if (target.source_id === 'schedule') return 'the weekly grid';
     if (target.source_id === 'library') {
       const item = libraryItem(target.channel_id);
-      return 'Library · ' + (item ? mediaName(item) : String(target.channel_id).split('/').pop().replace(/\.[a-z0-9]{2,4}$/i, ''));
+      const part = partText(target);
+      return 'Library · ' + (item ? mediaName(item) : String(target.channel_id).split('/').pop().replace(/\.[a-z0-9]{2,4}$/i, '')) + (part ? ' · ' + part : '');
     }
     const source = known.sources.find(s => s.id === target.source_id);
     const channel = known.programs.get(target.source_id)?.channels?.find(c => String(c.id) === String(target.channel_id));
@@ -468,6 +519,7 @@ window.VV = (() => {
   queueMicrotask(() => $$('.tool[data-tool=machinery]').forEach(b => b.setAttribute('aria-pressed', String(machinery.on))));
 
   return {api, watch, poke, pokeAll, h, append, fill, $, $$, icon, ICONS, fmt, toast, confirm, label, same, known, ROKU, mediaName, libraryItem, networks, networkOf,
+    still, stillInto, posterAt, episodeCode, partText, partLength,
     hls, play, json, machinery, commands, palette, shortcuts, store, signin, setKey, shell, PAGES, adFrame, adPicture,
     get key() { return key; }, watchers};
 })();

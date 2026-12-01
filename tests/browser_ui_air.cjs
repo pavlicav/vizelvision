@@ -104,7 +104,8 @@ run(async browser => {
   assert.equal(await find.inputValue(), '', 'the box clears once it is added');
   t.posts.length = 0;
 
-  // A recording goes straight in, to its end; arrow keys choose among matches.
+  // A recording asks how long it plays too (until it ends, the schedule waiting, by default);
+  // arrow keys choose among matches.
   await find.fill('jeopardy');
   await options.first().waitFor();
   assert.ok(await options.count() >= 2);
@@ -113,10 +114,15 @@ run(async browser => {
   const second = await options.nth(1).innerText();
   assert.match(second, /Recording/);
   await options.nth(1).click();
+  const recordingDialog = page.locator('.onair-dialog');
+  await recordingDialog.waitFor();
+  assert.equal(await recordingDialog.locator('input[name=onair-until][value=end]').isChecked(), true);
+  await recordingDialog.getByRole('button', {name: /Add to queue/}).click();
   await page.waitForTimeout(200);
   assert.equal(t.posts.length, 1);
-  assert.deepEqual(Object.keys(t.posts[0].body).sort(), ['release_type', 'target']);
+  assert.deepEqual(Object.keys(t.posts[0].body).sort(), ['release_type', 'target', 'until']);
   assert.equal(t.posts[0].body.target.source_id, 'library');
+  assert.deepEqual(t.posts[0].body.until, {kind: 'end'});
   t.posts.length = 0;
 
   // A game under way is marked live; a later program can only be scheduled; no match says so.

@@ -83,6 +83,11 @@ async function open(browser, page, {width = 1280, height = 900, api = {}, storag
       frames.push(where);
       return route.fulfill({contentType: 'image/jpeg', body: fs.readFileSync(path.join(FIXTURES, 'frame.jpg'))});
     }
+    // Stills from library files (library.Frames): the stand-in picture, and which the page asked for.
+    if (where === '/v1/sources/library/frame') {
+      frames.push(where + url.search);
+      return route.fulfill({contentType: 'image/jpeg', body: fs.readFileSync(path.join(FIXTURES, 'frame.jpg'))});
+    }
     // My ads' files: pictures and the card are the stand-in picture; an ad itself is a few bytes.
     if (/^\/v1\/my-ads\/file\/[0-9a-f]{12}$/.test(where)) return route.fulfill({contentType: 'video/mp4', body: Buffer.from('not really a video')});
     if (/^\/v1\/my-ads\/file\/[0-9a-z-]+\.(jpg|png)$/.test(where)) {

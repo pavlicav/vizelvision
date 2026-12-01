@@ -70,7 +70,7 @@ from .guide_index import GuideIndex
 from .sports_slots import SportsSlots
 from .discover import Discovery
 from .sports import SportsCatalog
-from .library import MediaLibrary
+from .library import Frames, MediaLibrary
 
 
 _STATIC_PATH = Path(__file__).with_name("static")
@@ -174,6 +174,9 @@ def handler_factory(
     admute_settings = AdMuteSettings(config.master.socket_path)
     admute_dir = Path(config.master.socket_path).parent
     worker_client = MasterClient(config.master)
+    # Stills from library files (the Sources page's thumbnails, scrub bar and Part picker).
+    library_frames = (Frames(config.library, Path(config.state_file).with_name('library-frames'))
+                      if getattr(config, 'library', None) and config.library.enabled else None)
     my_ads = MyAds(config.master.socket_path)
     my_ads_mix = ad_mix.MixStore(config.master.socket_path)
     my_ads_seen = ad_mix.Exposure(my_ads.plays_path)       # every play of each ad, for the mix's numbers
@@ -1026,6 +1029,23 @@ def handler_factory(
                     if coordinator.networks is None:
                         raise SourceUnavailableError("Source catalog is not configured")
                     self._json(HTTPStatus.OK, {"networks": coordinator.networks.listing()})
+                elif path == "/v1/sources/library/frame":
+                    # A still from a library file: ?id=<item ID>&t=<seconds>[&w=<width>] (library.Frames).
+                    if library_frames is None:
+                        raise ConfigError('The media library is not configured')
+                    query = parse_qs(parsed.query)
+                    try:
+                        at, width = float(query.get('t', ['0'])[0]), int(query.get('w', ['320'])[0])
+                    except ValueError as exc:
+                        raise ConfigError('t and w must be numbers') from exc
+                    body = library_frames.still(query.get('id', [''])[0], at, width)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header('Content-Type', 'image/jpeg')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.send_header('Cache-Control', 'private, max-age=86400')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif path.startswith("/v1/sources/") and path.endswith("/programs"):
                     if sources is None:
                         raise SourceUnavailableError("Source catalog is not configured")
@@ -1411,6 +1431,12 @@ def handler_factory(
                     if library is None or not library.config.enabled:
                         raise ConfigError('The media library is not configured')
                     self._json(HTTPStatus.ACCEPTED, library.scan_breaks(data.get('channel_id')))
+                elif path == "/v1/master/seek":
+                    # Move the library file on air: {seconds} into the file, or {by} seconds from
+                    # where it is (master_worker.py, _seek_step). Not in one of its ad breaks.
+                    if set(data) - {'seconds', 'by'} or len(data) != 1:
+                        raise ConfigError('Seek takes seconds (into the file) or by (from where it is)')
+                    self._json(HTTPStatus.ACCEPTED, worker_client.request('seek', data))
                 elif path == "/v1/master/hold":
                     if coordinator is None or not isinstance(playout, SourceQueue):
                         raise ConfigError("The master queue is not configured")

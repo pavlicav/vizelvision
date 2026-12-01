@@ -11,9 +11,14 @@ Library page). What is found is kept in the same cache, for as long as the file 
 unchanged. A tape cut by the ad stripper (a "(no ads)" Jeopardy! filed into Jellyfin, with its
 .json beside it) is the exception: where its ads were is written down, so it is read at once. A target may then ask for them: {'ad_breaks': seconds}, about that long of My
 ads at each break while the file waits (master_worker.py).
+
+A target may also play part of a file: {'start': seconds} cues it there instead of at its top,
+and {'end': seconds} ends it there as if the file stopped (the Part picker on the Sources page,
+2026-11-30). Both are seconds into the file; an end at (or past) the file's own end is dropped.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -31,6 +36,8 @@ LIBRARY_SOURCE_ID = 'library'
 VIDEO_EXTENSIONS = ('.mp4', '.m4v', '.mkv', '.ts', '.mov', '.webm', '.avi', '.mpg', '.mpeg')
 MAX_ITEMS = 20000
 MAX_DEPTH = 8
+PART_LEAST = 10        # a part of a file plays at least this long (seconds)
+PART_MOST = 48 * 3600  # no file is longer than this
 SCAN_SECONDS = 15
 PROBE_TIMEOUT = 20
 BREAK_SECONDS = (15, 180, 15)   # how long each ad break may be asked to run: least, most, step
@@ -58,6 +65,17 @@ def library_target(data):
         if isinstance(seconds, bool) or not isinstance(seconds, int) or not least <= seconds <= most or seconds % step:
             raise ConfigError(f'ad_breaks must be {least}-{most} seconds, in steps of {step}')
         target['ad_breaks'] = seconds
+    start, end = data.get('start'), data.get('end')
+    for name, value in (('start', start), ('end', end)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not 0 <= value <= PART_MOST):
+            raise ConfigError(f'{name} must be seconds into the file')
+    if end is not None and end - (start or 0) < PART_LEAST:
+        raise ConfigError(f'A part of a file plays at least {PART_LEAST} seconds')
+    if start:
+        target['start'] = round(float(start), 1)
+    if end is not None:
+        target['end'] = round(float(end), 1)
     return target
 
 
@@ -96,6 +114,37 @@ def cached_breaks(cache_file, item_id, identity):
             and isinstance(b.get('at'), (int, float)) and isinstance(b.get('resume'), (int, float))]
 
 
+# A show's episode in a file name: "Seinfeld.S07E21-22.The.Bottle.Deposit.DVDRip.x264-DiGG",
+# "How It's Made S09E11 Tequila, Waterbeds". What follows the episode, up to the release's tags,
+# is its name.
+_EPISODE = re.compile(r'(?:^|[ ._\-\[(])S(?P<season>\d{1,2})[ ._-]?E(?P<number>\d{1,3})(?:-?E?(?P<last>\d{1,3}))?(?=$|[ ._\-\])])',
+                      re.IGNORECASE)
+_RELEASE = re.compile(r'(?:^|[ ._\-\[(]+)(?:\d{3,4}p|4k|dvdrip|dvd|hdtv|web[ ._-]?dl|webrip|web|bluray|blu-ray|bdrip|brrip'
+                      r'|x26[45]|h[ ._]?26[45]|hevc|xvid|divx|aac|ddp?\d|dd\d|ac3|amzn|nf|hulu|repack|proper|internal'
+                      r'|obfuscated|dscp)\b.*$', re.IGNORECASE)
+_SEASON_FOLDER = re.compile(r'^(?:season|series|s)[ ._-]?\d{1,2}$', re.IGNORECASE)
+
+
+def describe_episode(relative):
+    """{'series', 'season', 'number', 'last' (a double episode's second), 'name'} for a file
+    named as a show's episode, else None. The series is the show's folder when there is one."""
+    path = PurePosixPath(relative)
+    match = _EPISODE.search(path.stem)
+    if not match:
+        return None
+    folders = path.parts[:-1]
+    if len(folders) >= 2 and _SEASON_FOLDER.match(folders[-1]):
+        series = folders[-2]
+    elif folders and not _SEASON_FOLDER.match(folders[-1]):
+        series = folders[-1]
+    else:
+        series = re.sub(r'[._]+', ' ', path.stem[:match.start()]).strip(' -') or None
+    name = _RELEASE.sub('', path.stem[match.end():])
+    name = re.sub(r'\s+', ' ', re.sub(r'(?<!\.)\.(?!\.)|_', ' ', name)).strip(' -.[]()') or None
+    return {'series': series, 'season': int(match['season']), 'number': int(match['number']),
+            'last': int(match['last']) if match['last'] else None, 'name': name}
+
+
 def describe_name(relative, root_name):
     """Display metadata from a file name; TV-Thing recordings carry title, channel and air time."""
     path = PurePosixPath(relative)
@@ -109,8 +158,21 @@ def describe_name(relative, root_name):
         return {'title': match['title'], 'channel': match['channel'], 'aired': aired,
                 'variant': match['variant'], 'collection': folder or root_name}
     title = path.stem if ' ' in path.stem else path.stem.replace('_', ' ')
-    return {'title': title.strip() or path.name, 'channel': None, 'aired': None, 'variant': None,
-            'collection': folder or root_name}
+    result = {'title': title.strip() or path.name, 'channel': None, 'aired': None, 'variant': None,
+              'collection': folder or root_name}
+    episode = describe_episode(relative)
+    if episode:
+        result['episode'] = episode
+    return result
+
+
+def episode_label(item):
+    """"Seinfeld · 9×04 The Blood" for a show's episode; None for anything else."""
+    episode = item.get('episode') if item else None
+    if not episode:
+        return None
+    number = f"{episode['season']}×{episode['number']:02d}" + (f"–{episode['last']:02d}" if episode.get('last') else '')
+    return ' · '.join(filter(None, (episode.get('series'), ' '.join(filter(None, (number, episode.get('name')))))))
 
 
 def probe(path, *, runner=subprocess.run):
@@ -270,6 +332,12 @@ class MediaLibrary:
             raise ChannelNotFoundError('Library file is no longer listed')
         if item.get('playable') is False:
             raise ConfigError(f"This file cannot play on master: {item.get('reason') or 'unsupported'}")
+        length = item.get('duration')
+        if isinstance(length, (int, float)) and length > 0:
+            if target.get('start', 0) > length - PART_LEAST:
+                raise ConfigError(f'The start is past the end of the file ({int(length // 60)}:{int(length % 60):02d})')
+            if target.get('end') is not None and target['end'] >= length - .5:
+                del target['end']   # to its end: the file's own end
         if 'ad_breaks' in target:
             if not self._breaks_root(item['root']):
                 raise ConfigError('Ad breaks are only for shows from a folder set up for them, not recordings')
@@ -295,7 +363,7 @@ class MediaLibrary:
 
     def label(self, channel_id):
         item = self.item(channel_id) if self.config.enabled else None
-        return item['title'] if item else PurePosixPath(str(channel_id)).stem
+        return (episode_label(item) or item['title']) if item else PurePosixPath(str(channel_id)).stem
 
     def _probe_loop(self):
         while True:
@@ -368,6 +436,70 @@ class MediaLibrary:
             self.thread.join(timeout=PROBE_TIMEOUT + 2)
         if self.break_thread:
             self.break_thread.join(timeout=2)
+
+
+class Frames:
+    """Stills from library files, for the Sources page: a thumbnail for each file, the frames
+    under the scrub bar and the Part picker's from and to. One ffmpeg seek per still, two at a
+    time at low priority, each kept on disk (state/library-frames) while its file is unchanged."""
+    WIDTHS = (160, 320, 480, 640)
+    RUNNING = 2
+    KEEP = 30000          # stills on disk; the oldest go past this
+    TIMEOUT = 20
+
+    def __init__(self, config, folder, *, runner=subprocess.run):
+        self.config, self.folder, self.runner = config, Path(folder), runner
+        self.slots = threading.BoundedSemaphore(self.RUNNING)
+        self.written = 0
+
+    def still(self, channel_id, seconds, width=320):
+        """JPEG bytes: the frame at whole second seconds of the file (or its last, if past the end)."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= PART_MOST:
+            raise ConfigError('t must be seconds into the file')
+        if width not in self.WIDTHS:
+            raise ConfigError('w must be one of ' + ', '.join(map(str, self.WIDTHS)))
+        path = resolve(self.config, channel_id)
+        stat = path.stat()
+        key = hashlib.sha1(f'{channel_id}\0{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()[:24]
+        second = int(seconds)
+        out = self.folder / key[:2] / f'{key}-{second}-{width}.jpg'
+        try:
+            return out.read_bytes()
+        except OSError:
+            pass
+        if not self.slots.acquire(timeout=self.TIMEOUT):
+            raise ConfigError('Busy making stills: try again')
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            part = out.with_suffix('.part')
+            # At the second asked; just past the last picture, a few seconds back; past the end, near it.
+            for seek in (['-ss', str(second)], ['-ss', str(max(0, second - 3))], ['-sseof', '-5']):
+                command = ['nice', '-n', '15', 'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
+                           *seek, '-i', str(path), '-map', '0:v:0', '-frames:v', '1',
+                           '-vf', f'scale={width}:-2', '-q:v', '5', '-f', 'image2', '-c:v', 'mjpeg', '-y', str(part)]
+                result = self.runner(command, capture_output=True, timeout=self.TIMEOUT)
+                if result.returncode == 0 and part.exists() and part.stat().st_size > 0:
+                    break
+            else:
+                part.unlink(missing_ok=True)
+                raise ChannelNotFoundError('No picture at that time')
+            os.replace(part, out)
+        except subprocess.TimeoutExpired as exc:
+            raise ChannelNotFoundError('The still took too long') from exc
+        finally:
+            self.slots.release()
+        self.written += 1
+        if self.written % 500 == 0:
+            threading.Thread(target=self._prune, name='library-frames-prune', daemon=True).start()
+        return out.read_bytes()
+
+    def _prune(self):
+        try:
+            stills = sorted(self.folder.glob('*/*.jpg'), key=lambda p: p.stat().st_mtime)
+            for old in stills[:max(0, len(stills) - self.KEEP)]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            logging.getLogger(__name__).warning('Could not prune library stills', exc_info=True)
 
 
 class FileLease:

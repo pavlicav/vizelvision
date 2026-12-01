@@ -57,12 +57,15 @@ class NotReadyInTime(SourcePrepareError):
 
 def hold_end(value):
     """A manual take's end: {'kind': 'time', 'at': ISO} or
-    {'kind': 'game', 'league', 'game_pk', 'game_date'}. None leaves it open-ended.
+    {'kind': 'game', 'league', 'game_pk', 'game_date'}, or {'kind': 'end'}: a library file
+    holds master until it has played to its end (2026-11-30). None leaves it open-ended.
     {'kind': 'program', 'program_id'} is resolved from listings by SourceCoordinator."""
     if value is None:
         return None
     if not isinstance(value, dict):
         raise ConfigError('until must be an object')
+    if value.get('kind') == 'end':
+        return {'end': True}
     if value.get('kind') == 'time':
         try:
             at = parse_time(value.get('at'))
@@ -85,7 +88,7 @@ def hold_end(value):
         except (TypeError, ValueError) as exc:
             raise ConfigError('until.game_date must use YYYY-MM-DD') from exc
         return {'game': {'league': league, 'game_pk': pk, 'game_date': day}}
-    raise ConfigError("until.kind must be 'time' or 'game'")
+    raise ConfigError("until.kind must be 'time', 'game' or 'end'")
 
 
 class SourceCoordinator:
@@ -372,6 +375,8 @@ class SourceCoordinator:
         ({'kind': 'time' | 'program' | 'game', ...}; None is open-ended), named for Up next."""
         end = (self._program_end(until.get('program_id'), target)
                if isinstance(until, dict) and until.get('kind') == 'program' else hold_end(until))
+        if end and end.get('end') and (target or {}).get('source_id') != 'library':
+            raise ConfigError('Only a file from the library plays until its end')
         return self._hold(end)
 
     def set_hold(self, until):

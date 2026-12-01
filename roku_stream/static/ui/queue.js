@@ -12,6 +12,8 @@ window.UpNext = (() => {
     if (hold.ending) return 'ending now';
     if (hold.cut) return 'until ' + (hold.cut.title || 'a higher-priority show') + ' cuts in at ' + fmt.clock(hold.until) + (hold.detail ? ' (' + hold.detail + ')' : '');
     if (hold.game) return 'until ' + (hold.game.title || 'the game') + ' ends' + (hold.detail ? ' (' + hold.detail + ')' : '');
+    if (hold.end) return 'until the file ends';
+    if (hold.target?.source_id === 'library' && hold.until) return 'until ' + fmt.clock(hold.until) + ' or the file’s end';
     return 'until ' + (hold.program ? hold.program.title + ' ends · ' : '') + fmt.clock(hold.until);
   }
   const showTarget = t => (t?.source_id === 'mlb' ? 'MLB · automatic routing' : t?.source_id === 'sunday-ticket' ? 'NFL Sunday Ticket'
@@ -110,9 +112,9 @@ window.UpNext = (() => {
     // not placed yet, and what already happened.
     function entryRow(item) {
       const media = item.target?.source_id === 'library' ? VV.libraryItem(item.target.channel_id) : null;
-      const kind = media ? 'Recording · ' + (media.duration ? fmt.dur(media.duration) : 'length unknown') + adBreaks(item.target) : item.origin === 'programming' ? 'Schedule · ' + (item.title || 'Programming block')
+      const kind = media ? 'Recording · ' + (media.duration ? fmt.dur(VV.partLength(item.target, media.duration)) : 'length unknown') + adBreaks(item.target) : item.origin === 'programming' ? 'Schedule · ' + (item.title || 'Programming block')
         : item.origin === 'manual_end' ? 'After the manual take ends · the schedule is off' : item.tune_anyway ? 'Channel only · program requirement waived' : item.program?.title || 'Live channel';
-      const end = item.hold_end, until = end?.game ? ' · until ' + (end.game.title || 'the game') + ' is final' : end?.until ? ' · until ' + fmt.clock(end.until) : '';
+      const end = item.hold_end, until = end?.game ? ' · until ' + (end.game.title || 'the game') + ' is final' : end?.end ? ' · until it ends, the schedule waiting' : end?.until ? ' · until ' + fmt.clock(end.until) : '';
       const due = (item.run_at ? fmt.when(item.run_at) : item.release_type === 'after_current' ? 'After what is ahead of it' : 'After ' + (item.after_game_title || 'game')) + until;
       const missed = item.program?.end && item.program.end < Date.now() / 1000 && !item.tune_anyway;
       const late = item.program?.start < Date.now() / 1000 && !missed;
@@ -146,7 +148,7 @@ window.UpNext = (() => {
     function where(s) {
       if (s.kind === 'recording') {
         const media = s.target?.source_id === 'library' ? VV.libraryItem(s.target.channel_id) : null;
-        return 'Recording · ' + (media?.duration ? fmt.dur(media.duration) : 'length unknown') + adBreaks(s.target);
+        return 'Recording · ' + (media?.duration ? fmt.dur(VV.partLength(s.target, media.duration)) : 'length unknown') + adBreaks(s.target);
       }
       return showTarget(s.target) + (s.kind === 'game' && score(s.game) ? ' · ' + score(s.game) : '');
     }
@@ -193,7 +195,7 @@ window.UpNext = (() => {
       if (!q.master_queue) { panel.hidden = true; return; }
       panel.hidden = false;
       const then = q.schedule_enabled ? 'the schedule' : 'OFF AIR';
-      state.textContent = q.hold ? 'On air ' + holdText(q.hold) + ' · then ' + (q.hold.game ? 'a game under way, Up next recordings or ' : '') + then + (q.hold.ending ? '' : '. Up next waits until then.')
+      state.textContent = q.hold ? 'On air ' + holdText(q.hold) + ' · then ' + (q.hold.game || q.hold.end ? 'a game under way, Up next recordings or ' : '') + then + (q.hold.ending ? '' : '. Up next waits until then.')
         : q.paused ? 'Paused · ' + (q.pause_reason || 'Ready when you are') : 'Running: Play now goes first; Add to queue plays after what is ahead of it.';
       state.textContent += warmText(q) + upgradeText(q);
       lamp.className = 'lamp ' + (q.paused && !q.hold ? 'warn' : q.hold ? 'pgm' : 'pvw');
@@ -201,7 +203,8 @@ window.UpNext = (() => {
       toggle.className = 'sm ' + (q.paused && !q.hold ? 'primary' : '');
       toggle.disabled = !!q.hold?.ending;
       const liveOn = master.on_air && !['library', 'ident'].includes(master.on_air.source_id);
-      change.hidden = q.hold ? !!q.hold.ending : !liveOn;
+      // A live source, or a library file (held until it ends, so the schedule waits for it).
+      change.hidden = q.hold ? !!q.hold.ending : !(liveOn || master.on_air?.source_id === 'library');
       change.lastChild.textContent = q.hold ? 'Change end time' : 'Set end time';
       const extra = added();
       clear.hidden = !extra.length; clear.textContent = 'Clear (' + extra.length + ')';

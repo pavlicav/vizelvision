@@ -2,15 +2,21 @@
 //   Play now      Front of Up next. It cuts in as soon as the source is ready, and ends a game
 //                 or take that is holding master.
 //   Add to queue  After everything waiting in Up next: it plays when what is before it ends.
-//                 A live source asks first how long it plays; a recording plays to its end.
+//                 It asks first how long it plays.
 //   Schedule      A show or game in the schedule at its start (a recording joins Up next then).
 // "Plays until" is how long a live source holds master once on: its game's final, the start of
 // the next scheduled show (OFF AIR passed over: the default when there is no game), its listed
-// program's end, a time, or no set end (then the schedule's next change takes over).
+// program's end, a time, or no set end (then the schedule's next change takes over). A recording
+// (since 2026-11-30) plays until it ends, the schedule waiting for it (the default: a game due
+// meanwhile then joins in progress), until a time (or its end, if sooner), or gives way to the
+// schedule's next show or game.
 // "Source", for NBC, FOX, ABC, CBS and The CW and their games: YouTube TV, or the antenna
 // (TV-Thing) if YouTube TV is not ready in time (the default); YouTube TV only; or the antenna.
 //
-// An item is {kind: 'channel'|'program'|'game'|'recording', target, title, detail?,
+// A recording's dialog also picks the part of the file that plays: From and To, each with its
+// picture, on a bar with the file's ad breaks (library.py: target start and end, in seconds).
+//
+// An item is {kind: 'channel'|'program'|'game'|'recording', target, title, detail?, file? (a recording's library item),
 //   program?: {id, title, start, end} (epoch seconds), game?: {league, game_pk, game_date,
 //   title, start (ISO), state}, duration? (seconds), youtube_tv? (the channel an MLB game is on)}.
 window.OnAir = (() => {
@@ -48,7 +54,11 @@ window.OnAir = (() => {
     return null;
   }
   function untilText(until, item) {
-    if (!until) return item.kind === 'recording' ? 'to its end' : 'with no set end';
+    const t = item.target || {};
+    if (!until && item.kind === 'recording' && (t.start || t.end != null))
+      return 'from ' + fmt.dur(t.start || 0) + ' to ' + (t.end != null ? fmt.dur(t.end) : 'its end');
+    if (!until) return item.kind === 'recording' ? 'until the schedule’s next show or game' : 'with no set end';
+    if (until.kind === 'end') return (t.start || t.end != null ? 'from ' + fmt.dur(t.start || 0) + ' ' : '') + 'until it ends (the schedule waits)';
     if (until.kind === 'game') return 'until ' + (item.game?.title || 'the game') + ' is final';
     if (until.kind === 'program') return 'until ' + (item.program?.title || 'the program') + ' ends at ' + fmt.clock(item.program.end);
     if (until.show) return 'until ' + until.show + ' starts at ' + fmt.clock(until.at);
@@ -68,10 +78,9 @@ window.OnAir = (() => {
     toast('Added to the end of Up next: ' + item.title + ', ' + untilText(until, item) + '.', {ok: true});
     await afterChange();
   }
-  // Add to queue as a person asks for it: a live source says how long it plays first.
+  // Add to queue as a person asks for it: how long it plays first (a recording too, since 2026-11-30).
   function add(item, {done} = {}) {
-    if (item.kind !== 'recording') return open(item, {action: 'queue', done});
-    return addToQueue(item).then(() => done?.());
+    return open(item, {action: 'queue', done});
   }
   function scheduleWindow(item) {
     const from = start(item) && start(item) > now() ? new Date(start(item) * 1000) : nextHalfHour();
@@ -79,9 +88,9 @@ window.OnAir = (() => {
     const to = item.program?.end && item.program.end > from / 1000 ? new Date(item.program.end * 1000) : new Date(from.getTime() + hours * 3600e3);
     return [from, to];
   }
-  async function schedule(item, from = scheduleWindow(item)[0], to = scheduleWindow(item)[1]) {
+  async function schedule(item, from = scheduleWindow(item)[0], to = scheduleWindow(item)[1], until = null) {
     if (item.kind === 'recording') {
-      await api('v1/queue', {target: item.target, release_type: 'at_time', run_at: from.toISOString()});
+      await api('v1/queue', {target: item.target, release_type: 'at_time', run_at: from.toISOString(), ...(until ? {until: sent(until)} : {})});
     } else if (item.game) {
       const g = item.game;
       await api('v1/programming/shows', {mode: 'game', start: from.toISOString(), end: to.toISOString(),
@@ -104,7 +113,7 @@ window.OnAir = (() => {
     dialog.innerHTML = '<div class="head"><div class="stack tight" style="gap:4px"><span class="label onair-kicker">Put on air</span><h2 id="onair-title"></h2><p class="hint onair-sub"></p></div></div>'
       + '<div class="body"><fieldset class="onair-source" hidden><legend class="label">Source</legend><div class="onair-sources"></div></fieldset>'
       + '<fieldset class="onair-until"><legend class="label">Plays until</legend><div class="onair-choices"></div>'
-      + '<p class="hint onair-checking" role="status"></p></fieldset><p class="onair-file hint"></p>'
+      + '<p class="hint onair-checking" role="status"></p></fieldset><fieldset class="onair-part" hidden><legend class="label">Plays</legend></fieldset><p class="onair-file hint"></p>'
       + '<p class="onair-note note" role="status"></p>'
       + '<div class="actions"><button type="button" data-act="now" class="take">▶ Play now</button><button type="button" data-act="queue">+ Add to queue</button><button type="button" class="quiet" data-act="cancel">Cancel</button></div>'
       + '<p class="hint onair-explain"></p>'
@@ -130,6 +139,17 @@ window.OnAir = (() => {
   // choice picked meanwhile stays picked.
   function renderChoices(item, options) {
     part('.onair-choices').replaceChildren();
+    if (item.kind === 'recording') {
+      // A file: until it ends (the schedule waits), a time, or the schedule's next show or game.
+      choice('end', 'It ends', 'The schedule waits for it: a show or game due meanwhile starts when it is over (a game joins in progress). Only a show of higher priority cuts in.');
+      const at = h('input', {type: 'datetime-local', 'aria-label': 'Plays until this time', style: {maxWidth: '230px', marginLeft: 'auto'}});
+      at.value = current.at || fmt.local(new Date(Math.max(Date.now() + 3600e3, nextHalfHour().getTime())));
+      const time = choice('time', 'A time', 'Or when it ends, if sooner', at);
+      at.addEventListener('input', () => { time.checked = true; current.picked = 'time'; current.at = at.value; });
+      choice('open', 'The schedule’s next show or game', 'It fills time: whatever is scheduled next cuts in at its start, even mid-file.');
+      (dialog.querySelector('input[name=onair-until][value=' + (current.picked || 'end') + ']')).checked = true;
+      return;
+    }
     const game = item.game || options.games?.[0], program = item.program?.end > now() && item.program.start <= now() ? item.program : options.program;
     const next = options.next_show && secondsOf(options.next_show.start) > now() ? options.next_show : null;
     current.game = game; current.program = program; current.next = next;
@@ -170,8 +190,8 @@ window.OnAir = (() => {
     return value === 'youtube' ? {...base, antenna: false} : base;
   }
   function chosenUntil() {
-    if (current.item.kind === 'recording') return null;
     const value = dialog.querySelector('input[name=onair-until]:checked')?.value;
+    if (value === 'end') return {kind: 'end'};
     if (value === 'game') { const g = current.game; return {kind: 'game', league: g.league || 'mlb', game_pk: g.game_pk, game_date: g.game_date}; }
     if (value === 'program') return {kind: 'program', program_id: current.program.id};
     if (value === 'next') {
@@ -197,7 +217,7 @@ window.OnAir = (() => {
     const fill = waiting.filter(i => i.release_type === 'after_current');
     part('.onair-explain').textContent = 'Add to queue: plays after '
       + (fill.length ? fill.length + ' waiting ' + (fill.length === 1 ? 'entry' : 'entries') + ' in Up next' : on ? label(on) + (hold ? ' (' + (hold.game && !hold.cut ? 'until its final' : 'until ' + fmt.clock(hold.until)) + ')' : '') : 'nothing: master is free, so it plays now')
-      + '. Live shows in the schedule still start on time.';
+      + (item.kind === 'recording' ? '. Once on, it plays as chosen above.' : '. Live shows in the schedule still start on time.');
     const play = part('[data-act=now]');
     play.disabled = !playable(item);
     play.textContent = paused ? '▶ Play now and resume' : '▶ Play now';
@@ -212,10 +232,14 @@ window.OnAir = (() => {
     part('.onair-sub').textContent = item.detail || label(item.target);
     part('.onair-error').textContent = '';
     const recording = item.kind === 'recording';
-    part('.onair-until').hidden = recording;
-    const ads = recording && item.target?.ad_breaks;
-    part('.onair-file').textContent = recording ? 'Plays to the end of the file' + (item.duration ? ' (' + Math.round(item.duration / 60) + ' min)' : '')
-      + (ads ? ', stopping at its ' + (item.ad_count ? item.ad_count + ' ' : '') + 'ad breaks for about ' + fmt.dur(ads) + ' of My ads each' : '') + '.' : '';
+    part('.onair-until').hidden = false;
+    const file = recording ? item.file || VV.libraryItem(item.target?.channel_id) : null;
+    const box = part('.onair-part');
+    box.replaceChildren(box.querySelector('legend'));
+    current.part = recording && file?.duration ? partPicker(file, item.target, () => fileText(item, file)) : null;
+    if (current.part) box.append(current.part.root);
+    box.hidden = !current.part;
+    fileText(item, file);
     part('.onair-file').hidden = !recording;
     renderChoices(item, {});
     part('.onair-sources').replaceChildren();
@@ -254,18 +278,109 @@ window.OnAir = (() => {
       renderNote();
     } catch (error) { if (token === opened) part('.onair-checking').textContent = error.message; }
   }
+  // What a recording plays: the part picked (or the whole file), and its ad breaks.
+  function fileText(item, file) {
+    if (item.kind !== 'recording') { part('.onair-file').textContent = ''; return; }
+    const ads = item.target?.ad_breaks, length = file?.duration || item.duration;
+    const picked = current?.part?.value() || {}, whole = !picked.start && picked.end == null;
+    const inPart = (file?.ad_breaks?.at || []).filter(t => t >= (picked.start || 0) && t < (picked.end ?? Infinity)).length;
+    part('.onair-file').textContent = (whole ? 'Plays to the end of the file' + (length ? ' (' + Math.round(length / 60) + ' min)' : '')
+      : 'Plays ' + fmt.dur(VV.partLength(picked, length)) + ' of the file, ' + VV.partText(picked, length))
+      + (ads ? ', stopping at ' + (whole ? 'its ' + (item.ad_count ? item.ad_count + ' ' : '') : inPart + ' of its ') + 'ad breaks for about ' + fmt.dur(ads) + ' of My ads each' : '') + '.';
+  }
+
+  /* Part of a file: From and To ---------------------------------------------------------------- */
+  // Two handles on a bar the length of the file (ad breaks marked), each end's picture above it,
+  // its time typed or nudged. value(): {start?, end?}: nothing for the whole file.
+  const PART_LEAST = 10;
+  function partPicker(file, target, changed) {
+    const whole = file.duration, ends = {from: target?.start || 0, to: Math.min(whole, target?.end ?? whole)};
+    const parse = text => { const p = String(text).trim().split(':').map(Number); return p.length > 3 || p.some(n => !Number.isFinite(n) || n < 0) ? null : p.reduce((a, n) => a * 60 + n, 0); };
+    const pics = {}, times = {}, handles = {};
+    const end = (name, caption) => {
+      const img = h('img', {alt: ''});
+      pics[name] = img;
+      times[name] = h('input', {class: 'part-time mono', type: 'text', inputmode: 'numeric', 'aria-label': caption + ' (minutes:seconds)', spellcheck: 'false'});
+      times[name].addEventListener('change', () => { const t = parse(times[name].value); if (t != null) set(name, t, true); else draw(); });
+      const nudge = (by, text) => { const b = h('button', {type: 'button', class: 'xs quiet', 'aria-label': caption + ' ' + text}, text); b.onclick = () => set(name, ends[name] + by, true); return b; };
+      return h('figure', {class: 'part-end', data: {part: name}}, h('div', {class: 'part-still'}, img),
+        h('figcaption', h('span', {class: 'label'}, caption), nudge(-5, '−5s'), times[name], nudge(5, '+5s')));
+    };
+    const track = h('div', {class: 'part-track'}), span = h('i', {class: 'part-span'});
+    track.append(h('i', {class: 'part-rail'}), span);
+    for (const at of file.ad_breaks?.state === 'ok' ? file.ad_breaks.at : []) track.append(h('i', {class: 'part-tick', title: 'Ad break at ' + fmt.dur(at), style: {left: 100 * at / whole + '%'}}));
+    for (const [name, caption] of [['from', 'From'], ['to', 'To']]) {
+      const handle = h('button', {type: 'button', class: 'part-handle', role: 'slider', 'aria-label': caption, 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(whole)), data: {part: name}});
+      handle.addEventListener('keydown', e => {
+        const by = {ArrowLeft: -1, ArrowRight: 1, ArrowDown: -1, ArrowUp: 1, PageDown: -60, PageUp: 60}[e.key];
+        if (by != null) { e.preventDefault(); set(name, ends[name] + by * (e.shiftKey ? 10 : 1)); }
+        else if (e.key === 'Home') { e.preventDefault(); set(name, 0); } else if (e.key === 'End') { e.preventDefault(); set(name, whole); }
+      });
+      handles[name] = handle; track.append(handle);
+    }
+    const sum = h('span', {class: 'part-sum mono'});
+    const reset = h('button', {type: 'button', class: 'xs quiet'}, 'Whole file');
+    reset.onclick = () => { ends.from = 0; ends.to = whole; draw(true); };
+    const root = h('div', {class: 'part-picker'}, h('div', {class: 'part-ends'}, end('from', 'From'), end('to', 'To')), track, h('div', {class: 'row between'}, sum, reset));
+    let frameTimer = 0;
+    function draw(frames = false) {
+      for (const name of ['from', 'to']) {
+        const pct = 100 * ends[name] / whole;
+        handles[name].style.left = pct + '%';
+        handles[name].setAttribute('aria-valuenow', String(Math.round(ends[name])));
+        handles[name].setAttribute('aria-valuetext', fmt.dur(ends[name]));
+        if (document.activeElement !== times[name]) times[name].value = fmt.dur(ends[name]);
+      }
+      span.style.left = 100 * ends.from / whole + '%'; span.style.width = 100 * (ends.to - ends.from) / whole + '%';
+      const all = ends.from < .5 && ends.to > whole - .5;
+      sum.textContent = all ? 'The whole file · ' + fmt.dur(whole) : 'Plays ' + fmt.dur(ends.to - ends.from) + ' · ' + fmt.dur(ends.from) + ' → ' + fmt.dur(ends.to);
+      reset.hidden = all;
+      clearTimeout(frameTimer);
+      frameTimer = setTimeout(() => {
+        VV.stillInto(pics.from, file.id, ends.from, 320);
+        VV.stillInto(pics.to, file.id, Math.max(0, Math.min(ends.to - 1, whole - 2)), 320);   // its last picture
+      }, frames ? 0 : 180);
+      changed?.();
+    }
+    function set(name, t, frames = false) {
+      t = Math.round(Math.max(0, Math.min(whole, t)));
+      if (name === 'from') ends.from = Math.min(t, Math.max(0, ends.to - PART_LEAST));
+      else ends.to = Math.max(t, Math.min(whole, ends.from + PART_LEAST));
+      draw(frames);
+    }
+    // Press anywhere on the bar: the nearer handle comes there and follows the pointer.
+    let dragging = null;
+    const at = e => { const r = track.getBoundingClientRect(); return whole * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); };
+    track.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      const t = at(e);
+      dragging = e.target.dataset?.part || (Math.abs(t - ends.from) <= Math.abs(t - ends.to) ? 'from' : 'to');
+      track.setPointerCapture(e.pointerId); handles[dragging].focus(); set(dragging, t); e.preventDefault();
+    });
+    track.addEventListener('pointermove', e => { if (dragging) set(dragging, at(e)); });
+    const drop = () => { if (dragging) { dragging = null; draw(true); } };
+    track.addEventListener('pointerup', drop); track.addEventListener('pointercancel', drop);
+    draw(true);
+    return {root, value() {
+      const out = {};
+      if (ends.from >= 1) out.start = Math.round(ends.from);
+      if (ends.to < whole - .5) out.end = Math.round(ends.to);
+      return out;
+    }};
+  }
+
   async function act(action) {
     const {item, done} = current, error = part('.onair-error');
     error.textContent = '';
     const buttons = [...dialog.querySelectorAll('[data-act]')];
     buttons.forEach(b => { b.dataset.was = b.disabled; b.disabled = true; });
     try {
-      const target = chosenTarget(), chosen = {...item, target};
+      const target = {...chosenTarget(), ...(current.part ? current.part.value() : {})}, chosen = {...item, target};
       if (action === 'schedule') {
         const from = new Date(part('[data-time=from]').value), to = new Date(part('[data-time=to]').value);
         if (!Number.isFinite(from.getTime()) || from <= new Date()) throw Error('Choose a future start time.');
         if (item.kind !== 'recording' && !(to > from)) throw Error('Choose an end after the start.');
-        await schedule(chosen, from, to);
+        await schedule(chosen, from, to, item.kind === 'recording' ? chosenUntil() : null);
       } else {
         let until = chosenUntil();
         // A listed program belongs to its own source's guide: on another source it ends at the same time.
@@ -297,7 +412,7 @@ window.OnAir = (() => {
     }
     if (!compact || !playable(item)) {
       const more = button('', 'More options for', () => open(item, {action: playable(item) ? 'now' : 'schedule'}), 'quiet icon onair-more');
-      more.append(icon(ICONS.more)); more.title = 'More: plays until, schedule for later';
+      more.append(icon(ICONS.more)); more.title = item.kind === 'recording' ? 'More: play part of it, schedule for later' : 'More: plays until, schedule for later';
     }
     return box;
   }
@@ -320,8 +435,8 @@ window.OnAir = (() => {
     const now = channel.now?.id && channel.now.end > Date.now() / 1000 ? channel.now : null;
     return {kind: 'channel', target, title: (channel.number ? channel.number + ' · ' : '') + channel.name, detail: source.name + (now ? ' · now: ' + now.title : channel.note ? ' · ' + channel.note : ''), program: now};
   }
-  const recordingItem = file => ({kind: 'recording', target: {source_id: 'library', channel_id: file.id}, title: file.title,
-    detail: 'Media Library · ' + VV.mediaName(file), duration: file.duration});
+  const recordingItem = file => ({kind: 'recording', target: {source_id: 'library', channel_id: file.id}, title: file.episode ? VV.mediaName(file) : file.title,
+    detail: 'Media Library · ' + VV.mediaName(file), duration: file.duration, file});
 
   /* Sports: NFL by week, other leagues for the next ten days, with the same actions ----------------- */
   function gameItem(g) {
@@ -422,7 +537,9 @@ window.OnAir = (() => {
     const radio = (value, text, detail, extra) => h('label', {class: 'check'}, h('input', {type: 'radio', name: 'take-end', value}), h('span', h('strong', text), detail ? h('small', detail) : null), extra || null);
     const custom = h('input', {type: 'datetime-local', id: 'take-custom', 'aria-label': 'Custom end time', style: {maxWidth: '230px', marginLeft: 'auto'}});
     const gameSelect = h('select', {id: 'take-game', 'aria-label': 'Game', style: {maxWidth: '260px', marginLeft: 'auto'}});
+    const file = target.source_id === 'library';
     const choices = h('div', {class: 'stack tight'},
+      file ? radio('end', 'When the file ends', 'The schedule waits for it; a game due meanwhile then joins in progress.') : null,
       radio('boundary', (boundary.getMinutes() === 30 ? ':30' : 'Top of the hour') + ' · ' + fmt.clock(boundary)));
     const nextRow = radio('next', 'When the next scheduled show starts', 'OFF AIR before it is passed over'); nextRow.hidden = true;
     const programRow = radio('program', 'When the listed program ends', 'End time from the TV guide listing'); programRow.hidden = true;
@@ -442,14 +559,15 @@ window.OnAir = (() => {
     endDialog.querySelectorAll('input[name=take-end]').forEach(r => r.addEventListener('click', () => { touched = true; }));
     custom.oninput = () => { touched = true; pick('custom'); };
     gameSelect.onchange = () => { touched = true; pick('game'); };
-    pick('boundary');
+    pick(file ? 'end' : 'boundary');
     cancel.onclick = () => endDialog.close();
     endDialog.addEventListener('close', () => endDialog?.remove());
     save.onclick = async () => {
       let until;
       try {
         const value = endDialog.querySelector('input[name=take-end]:checked')?.value;
-        if (value === 'game') { const g = games[Number(gameSelect.value) || 0]; if (!g) throw Error('No game to follow on this source.'); until = {kind: 'game', league: g.league, game_pk: g.game_pk, game_date: g.game_date}; }
+        if (value === 'end') until = {kind: 'end'};
+        else if (value === 'game') { const g = games[Number(gameSelect.value) || 0]; if (!g) throw Error('No game to follow on this source.'); until = {kind: 'game', league: g.league, game_pk: g.game_pk, game_date: g.game_date}; }
         else if (value === 'program') { if (!program) throw Error('No program listing for this source.'); until = {kind: 'program', program_id: program.id}; }
         else if (value === 'next') { if (!next || secondsOf(next.start) <= now()) throw Error('No scheduled show coming up.'); until = {kind: 'time', at: new Date(secondsOf(next.start) * 1000).toISOString()}; }
         else if (value === 'custom') { const d = new Date(custom.value); if (!Number.isFinite(d.getTime()) || d <= new Date()) throw Error('Choose a future date and time.'); until = {kind: 'time', at: d.toISOString()}; }
@@ -474,7 +592,7 @@ window.OnAir = (() => {
         gameSelect.hidden = games.length < 2;
         if (games.length < 2) gameRow.querySelector('small').textContent = games[0].title + (games[0].status ? ' · ' + games[0].status : '');
       }
-      if (!touched) pick(games.length ? 'game' : program ? 'program' : 'boundary');
+      if (!touched) pick(file ? 'end' : games.length ? 'game' : program ? 'program' : 'boundary');
       checking.textContent = (options.warnings || []).join(' · ');
     } catch (e) { checking.textContent = 'Could not check the guide or games: ' + e.message; }
   }

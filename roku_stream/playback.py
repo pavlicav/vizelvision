@@ -90,6 +90,7 @@ class Fill:
     until: datetime | None = None
     game: dict | None = None
     started: datetime | None = None   # Its game's start, for "Joins in progress".
+    holds: bool = False               # A recording played until its end: timed entries wait.
 
 
 def project(now, horizon, current, entries, recordings, *, game_end, schedule_at, dropped=None):
@@ -128,7 +129,8 @@ def project(now, horizon, current, entries, recordings, *, game_end, schedule_at
             entry = fill.pop(0)
             if not entry.live:
                 return Program(entry.title, 'recording', entry.target, at, at + (entry.length or UNKNOWN_LENGTH),
-                               source='recording', notes=[] if entry.length else ['Length unknown'], item=entry.item)
+                               entry.holds, source='queue' if entry.holds else 'recording', rank=HELD if entry.holds else NORMAL,
+                               notes=[] if entry.length else ['Length unknown'], item=entry.item)
             if entry.until is not None and entry.until <= at:
                 drop(entry, 'Its end time passes before it could air')
                 continue
@@ -352,7 +354,11 @@ def _fill(item, length, label, game_end, game_info=lambda game: None):
     anything else is live, held until the end it was given (a time, or its game's final)."""
     target = dict(item.target or {})
     if target.get('source_id') == 'library':
-        return Fill(label(target['channel_id']), target, _seconds(length(target['channel_id'])), item.id)
+        full = length(target['channel_id'])
+        if isinstance(full, (int, float)) and full > 0 and (target.get('start') or target.get('end')):
+            full = min(full, target.get('end') or full) - (target.get('start') or 0)   # part of the file
+        return Fill(label(target['channel_id']), target, _seconds(full), item.id,
+                    holds=bool((item.hold_end or {}).get('end')))
     end = item.hold_end or {}
     game = end.get('game') or item.game
     until = (datetime.fromisoformat(end['until']) if end.get('until')
@@ -422,6 +428,11 @@ def _current(now, status, items, on_air, game_end, length, label, colors, queue)
     left = None
     if media.get('duration_seconds') and media.get('position_seconds') is not None:
         left = timedelta(seconds=max(0, media['duration_seconds'] - media['position_seconds']))
+        left += timedelta(seconds=(on_air.get('break_plan') or {}).get('left_seconds') or 0)
+    if hold and hold.get('end') and source == 'library':   # a file held until its end
+        known = _seconds(length(on_air.get('channel_id')))
+        return Program(label(on_air.get('channel_id')), 'recording', on_air, since,
+                       now + (left or known or UNKNOWN_LENGTH), True, source='queue', rank=HELD, item=mine)
     if source == 'ident':
         return Program('Station ID', 'ident', on_air, now, now + (left or timedelta(seconds=30)), source='queue')
     if source == 'library':

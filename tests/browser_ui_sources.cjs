@@ -103,26 +103,72 @@ run(async browser => {
   assert.equal(t.posts.at(-1).path, '/v1/programming/shows');
   assert.equal(t.posts.at(-1).body.mode, 'program');
 
-  // The library: TV-Thing's recordings fold away, closed until opened (remembered); a recording
-  // plays to its end; a folder can be queued in order.
+  // The library (library.js): collections as tabs, programmes and folders as tiles, each with a
+  // still; a tile opens to its files (remembered). A recording plays to its end; a programme can
+  // be queued in order, oldest first.
   await page.locator('#sources [data-source=library]').click();
-  const folder = page.locator('.collection .fold', {hasText: 'TV Recordings'});
-  await folder.waitFor();
-  assert.equal(await folder.getAttribute('aria-expanded'), 'false');
-  assert.equal(await page.locator('.media-row').count(), 0);
-  await folder.click();
-  await page.waitForSelector(`.media-row[data-id="${REC}"]`);
-  assert.equal(await page.locator('.media-row').count(), 5, 'one programme: its recordings straight in the folder');
-  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('vv.libraryFolds'))), {'folder:TV Recordings': true});
+  const tile = page.locator('.lib-tile', {hasText: 'Jeopardy!'});
+  await tile.waitFor();
+  assert.match(await tile.innerText(), /5 recordings/);
+  assert.equal(await tile.getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('.lib-row').count(), 0);
+  await tile.click();
+  await page.waitForSelector(`.lib-row[data-id="${REC}"]`);
+  assert.equal(await page.locator('.lib-row').count(), 5, 'the programme\'s recordings, newest first');
+  assert.match(await page.locator('.lib-row').first().innerText(), /7\.1 WJLA/);
+  assert.deepEqual(Object.values(await page.evaluate(() => JSON.parse(localStorage.getItem('vv.libraryOpen')))), ['tv-recordings|programme|Jeopardy!']);
+  await page.waitForFunction(() => [...document.querySelectorAll('.lib-row img')].some(i => i.src.startsWith('blob:')), null, {timeout: 5000});
+  assert.ok(t.frames.some(f => f.startsWith('/v1/sources/library/frame?id=') && /&w=160$/.test(f)), 'row stills at 160 wide');
+  // Add to queue asks how long it plays, as for a live source: until it ends (the schedule
+  // waiting for it) by default; or until the schedule's next show or game, which cuts in.
   t.posts.length = 0;
-  await page.locator(`.media-row[data-id="${REC}"]`).getByRole('button', {name: /^Add to queue/}).click();
+  await page.locator(`.lib-row[data-id="${REC}"]`).getByRole('button', {name: /^Add to queue/}).click();
+  const asks = page.locator('.onair-dialog');
+  await asks.waitFor();
+  assert.match(await asks.locator('.onair-kicker').innerText(), /Add to queue · how long it plays/i);
+  assert.equal(await asks.locator('input[name=onair-until][value=end]').isChecked(), true, 'until it ends, by default');
+  await asks.getByRole('button', {name: /Add to queue/}).click();
   await page.waitForTimeout(150);
-  assert.deepEqual(t.posts[0].body, {target: {source_id: 'library', channel_id: REC}, release_type: 'after_current'});
+  assert.deepEqual(t.posts[0].body, {target: {source_id: 'library', channel_id: REC}, release_type: 'after_current', until: {kind: 'end'}});
+  await page.locator(`.lib-row[data-id="${REC}"]`).getByRole('button', {name: /^Add to queue/}).click();
+  await asks.locator('input[name=onair-until][value=open]').check();
+  await asks.getByRole('button', {name: /Add to queue/}).click();
+  await page.waitForTimeout(150);
+  assert.deepEqual(t.posts[1].body, {target: {source_id: 'library', channel_id: REC}, release_type: 'after_current'}, 'gives way: no end');
   t.posts.length = 0;
   await page.getByRole('button', {name: /Add all of .* to the queue in order/}).click();
   await page.waitForTimeout(400);
-  assert.equal(t.posts.length, 5, 'every file of the collection, one by one');
+  assert.equal(t.posts.length, 5, 'every file of the programme, one by one');
   assert.ok(t.posts.every(p => p.body.release_type === 'after_current'));
+  const queuedIds = t.posts.map(p => p.body.target.channel_id);
+  assert.deepEqual(queuedIds, [...queuedIds].sort(), 'oldest first');
+
+  // Part of a file: Play now's dialog picks From and To (typed, nudged, or dragged on the bar).
+  t.posts.length = 0;
+  await page.locator(`.lib-row[data-id="${REC}"]`).getByRole('button', {name: /^Play now/}).click();
+  const picker = page.locator('.onair-dialog .onair-part');
+  await picker.waitFor();
+  assert.match(await picker.locator('.part-sum').innerText(), /The whole file · 32:58/);
+  assert.match(await page.locator('.onair-dialog .onair-file').innerText(), /Plays to the end of the file/);
+  await picker.getByLabel('From (minutes:seconds)').fill('1:00');
+  await picker.getByLabel('From (minutes:seconds)').press('Tab');
+  await picker.getByLabel('To (minutes:seconds)').fill('12:30');
+  await picker.getByLabel('To (minutes:seconds)').press('Tab');
+  await picker.getByRole('button', {name: 'From +5s'}).click();
+  assert.match(await picker.locator('.part-sum').innerText(), /Plays 11:25 · 1:05 → 12:30/);
+  assert.match(await page.locator('.onair-dialog .onair-file').innerText(), /Plays 11:25 of the file, 1:05–12:30 of 32:58/);
+  await page.locator('.onair-dialog').getByRole('button', {name: /Play now/}).click();
+  await page.waitForTimeout(200);
+  assert.deepEqual(t.posts.at(-1).body, {target: {source_id: 'library', channel_id: REC, start: 65, end: 750}, release_type: 'now', until: {kind: 'end'}, resume: true});
+  // Whole file again: nothing about a part is sent.
+  await page.locator(`.lib-row[data-id="${REC}"]`).getByRole('button', {name: /^Play now/}).click();
+  await picker.waitFor();
+  assert.match(await picker.locator('.part-sum').innerText(), /The whole file/);
+  await page.locator('.onair-dialog input[name=onair-until][value=time]').check();
+  await page.locator('.onair-dialog').getByRole('button', {name: /Add to queue/}).click();
+  await page.waitForTimeout(200);
+  assert.deepEqual(t.posts.at(-1).body.target, {source_id: 'library', channel_id: REC});
+  assert.equal(t.posts.at(-1).body.until.kind, 'time', 'a time: until then, or its end if sooner');
 
   // Roku: one card for every Roku service, with its controls.
   await page.locator('#sources [data-source=roku]').click();
@@ -149,21 +195,72 @@ run(async browser => {
   assert.deepEqual(t.unknown, []);
   await t.ctx.close();
 
-  // A folder of several programmes: one recorded more than once folds by itself, the others are rows.
-  const mixed = await open(browser, '/sources', {storage: {sourcesFilter: 'library', libraryFolds: {'folder:TV Recordings': true}}, edit: F => {
+  // Shows: a show's tile opens to its seasons (the one on air first), episodes named from their
+  // files. On master, the transport moves the file: steps gather into one seek, the bar seeks
+  // where it is let go, and the next episode is a press away.
+  const SHOW = 'jellyfin-tv/Seinfeld/Season 6/Seinfeld.S06E14.The.Understudy.DVDRip.x264-DiGG.mkv';
+  const shows = await open(browser, '/sources', {storage: {sourcesFilter: 'library'}, api: {'POST /v1/master/seek': () => ({accepted: true})}, edit: F => {
     const library = F.programs.library, one = library.items[0];
-    library.items.push({...one, id: 'tv-recordings/Celtics at Pistons (ad training).mp4', path: 'Celtics at Pistons (ad training).mp4', title: 'Celtics at Pistons (ad training)', aired: one.aired + 86400});
+    library.roots.push({available: true, count: 4, error: null, id: 'jellyfin-tv', name: 'Jellyfin TV'});
+    const episode = (season, number, name) => ({...one, id: `jellyfin-tv/Seinfeld/Season ${season}/Seinfeld.S0${season}E${number}.${name.replace(/ /g, '.')}.DVDRip.x264-DiGG.mkv`,
+      root: 'jellyfin-tv', path: `Seinfeld/Season ${season}/Seinfeld.S0${season}E${number}.x.mkv`, collection: `Seinfeld/Season ${season}`, channel: null, aired: null,
+      title: 'Seinfeld.S0' + season, duration: 1330, episode: {series: 'Seinfeld', season, number: Number(number), last: null, name},
+      ad_breaks: {state: 'ok', at: [400, 900], slugs: false, reason: null, scanned: 1}});
+    library.items.push(episode(5, '01', 'The Mango'), episode(6, '14', 'The Understudy'), episode(6, '15', 'The Farm'), episode(6, '16', 'The Pilot'));
+    F.master.on_air = {id: 'abc', source_id: 'library', channel_id: SHOW, generation: '1:1', ad_breaks: 60,
+      media: {position_seconds: 300, duration_seconds: 1330}, break_plan: {seconds: 60, count: 2, aired: 0, skipped: 0, state: 'play', next_at: 400, left_seconds: 120}};
   }});
-  const jeopardy = mixed.page.locator('.season-title .fold', {hasText: 'Jeopardy!'});
-  await jeopardy.waitFor();
-  assert.equal(await jeopardy.getAttribute('aria-expanded'), 'false');
-  assert.match(await jeopardy.innerText(), /5 recordings/);
-  assert.equal(await mixed.page.locator('.media-row').count(), 1, 'only the programme recorded once');
-  await jeopardy.click();
-  await mixed.page.waitForSelector('.media-row.nested');
-  assert.equal(await mixed.page.locator('.media-row.nested').count(), 5);
-  assert.deepEqual(mixed.errors, []);
-  await mixed.ctx.close();
+  const sp = shows.page;
+  const seinfeld = sp.locator('.lib-tile', {hasText: 'Seinfeld'});
+  await seinfeld.locator('.lib-onair').waitFor();
+  assert.match(await seinfeld.innerText(), /On air[\s\S]*2 seasons · 4 episodes/i);
+  await sp.locator('.lib-bar .seg').getByRole('tab', {name: /Jellyfin TV/}).click();
+  await sp.locator('.lib-tile', {hasText: 'Seinfeld'}).click();
+  const seasons = sp.locator('.lib-seasons');
+  await seasons.waitFor();
+  assert.equal(await seasons.getByRole('tab', {name: /S6 · 3/}).getAttribute('aria-selected'), 'true', 'the season on air');
+  assert.equal(await sp.locator('.lib-row').count(), 3);
+  assert.match(await sp.locator('.lib-row[data-live=true]').innerText(), /6×14\s*The Understudy[\s\S]*On master · 5:00/);
+  await seasons.getByRole('tab', {name: /S5/}).click();
+  assert.match(await sp.locator('.lib-row').first().innerText(), /5×01\s*The Mango/);
+
+  const tp = sp.locator('.tp');
+  await tp.waitFor();
+  assert.match(await tp.locator('.tp-title').innerText(), /Seinfeld · 6×14 The Understudy/);
+  assert.equal(await tp.locator('.tp-tick').count(), 2, 'the show\'s ad breaks on the bar');
+  assert.match(await tp.locator('.tp-next .take').innerText(), /6×15 The Farm/);
+  shows.posts.length = 0;
+  await tp.getByRole('button', {name: 'Forward 30 seconds'}).click();
+  await tp.getByRole('button', {name: 'Forward 30 seconds'}).click();
+  await tp.getByRole('button', {name: 'Forward 5 minutes'}).click();
+  await sp.waitForTimeout(700);
+  assert.equal(shows.posts.length, 1, 'three presses, one seek');
+  assert.equal(shows.posts[0].path, '/v1/master/seek');
+  assert.equal(shows.posts[0].body.seconds, 660);
+  const box = await tp.locator('.tp-track').boundingBox();
+  await sp.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await tp.locator('.tp-hover:not([hidden])').waitFor();
+  assert.match(await tp.locator('.tp-hover span').innerText(), /11:05/);
+  await sp.mouse.down(); await sp.mouse.up();
+  await sp.waitForTimeout(200);
+  assert.equal(shows.posts.at(-1).body.seconds, 665);
+  await tp.locator('.tp-next .take').click();
+  await sp.locator('.onair-dialog .onair-part').waitFor();
+  assert.match(await sp.locator('#onair-title').innerText(), /6×15 The Farm/i);
+  await sp.keyboard.press('Escape');
+  // A file already on air can be held until it ends: Up next's Set end time.
+  shows.posts.length = 0;
+  await sp.locator('#hold-change:not([hidden])').click();
+  const ends = sp.locator('#take-dialog');
+  await ends.waitFor();
+  assert.equal(await ends.locator('input[name=take-end][value=end]').isChecked(), true, 'when the file ends, by default');
+  await ends.locator('#take-confirm').click();
+  await sp.waitForTimeout(200);
+  assert.deepEqual(shows.posts.at(-1), {method: 'POST', path: '/v1/master/hold', body: {until: {kind: 'end'}}});
+  assert.equal(await shows.page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+  assert.deepEqual(shows.errors, []);
+  assert.deepEqual(shows.unknown, []);
+  await shows.ctx.close();
 
   // NHL on ESPN Unlimited: a Roku source whose rows are the day's games; queued, a game keeps
   // its date and holds until its final.

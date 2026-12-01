@@ -1213,12 +1213,16 @@ class FileInput(DecodedInput):
     RIDES_OUT_STALLS = True
     RIDES_OUT_ON_AIR = False  # A file holds its picture with freeze() instead.
 
-    def __init__(self, output: MasterMedia, slot: int, url: str, *, start_seconds=0, select_audio=False):
+    def __init__(self, output: MasterMedia, slot: int, url: str, *, start_seconds=0, end_seconds=None,
+                 select_audio=False):
         self.cued = self.started = self.finished = self.frozen = False
         self.frozen_at = None
         self.holder = None
         self.ended = set()
         self.start_ns = int(start_seconds * 1_000_000_000)
+        # Part of a file (library.py, a target's start and end): at end_ns each track ends as
+        # if the file did, so the file completes there like at its own end.
+        self.end_ns = int(end_seconds * 1_000_000_000) if end_seconds else None
         self.first_video_ns = None
         self.stop_ns, self.stopped = None, False
         self.dropped = 0   # buffers dropped past a stop: a handful each break
@@ -1259,15 +1263,21 @@ class FileInput(DecodedInput):
     def _stop_probe(self, pad, info, kind):
         gst = self.gst
         with self.lock:
-            stop = self.stop_ns
-        if stop is None:
+            stop, end = self.stop_ns, self.end_ns
+        if stop is None and end is None:
             return gst.PadProbeReturn.OK
         buffer = info.get_buffer()
         event = pad.get_sticky_event(gst.EventType.SEGMENT, 0)
         if event is None or buffer is None or buffer.pts == gst.CLOCK_TIME_NONE:
             return gst.PadProbeReturn.OK
         position = event.parse_segment().to_stream_time(gst.Format.TIME, buffer.pts)
-        if position == gst.CLOCK_TIME_NONE or position < stop:
+        if position == gst.CLOCK_TIME_NONE:
+            return gst.PadProbeReturn.OK
+        if end is not None and position >= end:
+            with self.lock:
+                self.ended.add(kind)   # the part's end: this track is over (poll() completes the file)
+            return gst.PadProbeReturn.DROP
+        if stop is None or position < stop:
             return gst.PadProbeReturn.OK
         with self.lock:
             self.dropped += 1
@@ -1444,8 +1454,18 @@ class FileInput(DecodedInput):
         super().close()
 
     def progress(self):
+        """Where the file is. With an end set (part of a file), duration_seconds is that end, so
+        what counts the time left (Up next, the next file's start) stops there; file_seconds is
+        the whole file's length, start_seconds and end_seconds the part played."""
         gst = self.gst
         ok, position = self.pipeline.query_position(gst.Format.TIME)
         known, duration = self.pipeline.query_duration(gst.Format.TIME)
-        return {'position_seconds': round(position / gst.SECOND, 1) if ok and position >= 0 else None,
-                'duration_seconds': round(duration / gst.SECOND, 1) if known and duration > 0 else None}
+        whole = round(duration / gst.SECOND, 1) if known and duration > 0 else None
+        result = {'position_seconds': round(position / gst.SECOND, 1) if ok and position >= 0 else None,
+                  'duration_seconds': whole}
+        if self.start_ns or self.end_ns:
+            end = round(self.end_ns / gst.SECOND, 1) if self.end_ns else None
+            result.update(file_seconds=whole, start_seconds=round(self.start_ns / gst.SECOND, 1), end_seconds=end)
+            if end is not None:
+                result['duration_seconds'] = min(whole, end) if whole else end
+        return result
